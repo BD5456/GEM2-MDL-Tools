@@ -33,20 +33,296 @@ import shutil
 import subprocess
 import tempfile
 import json
+from contextlib import contextmanager
+from functools import wraps
 from itertools import combinations
 from datetime import datetime, timezone
 from bpy.app.handlers import persistent
 from mathutils import Matrix, Vector
 
-from .i18n import _
+from .automation_runtime import (
+    current_export_route, export_route_scope, normalize_export_route,
+)
+from .i18n import _, _load_locale, _locale_text, _rna
 from .texture_export import (
     TextureStager,
     fill_black_alpha,
     image_file_to_tga,
     iter_material_images,
+    normal_staging_variant,
     resolve_material_image,
     resolved_image_path,
 )
+from .texture_resolve import (
+    broken_texture_signature,
+    fix_scene_textures,
+    install_texture_guard,
+    scene_model_dir,
+    uninstall_texture_guard,
+)
+
+
+def _scene_contains(scene, obj):
+    """Return whether *obj* is linked to *scene* without trusting names.
+
+    Blender objects can be linked to more than one scene and object names are
+    only a convenient lookup key, not an ownership boundary.  Cross-scene
+    helpers therefore compare the actual RNA object identity first.
+    """
+    if scene is None or obj is None:
+        return False
+    try:
+        return any(candidate is obj for candidate in scene.objects)
+    except (AttributeError, ReferenceError, RuntimeError, TypeError):
+        return False
+
+
+def _scene_for_objects(*objects, fallback=None):
+    """Resolve the scene that owns the supplied Blender objects.
+
+    UI callbacks naturally run in ``bpy.context.scene``.  Public pipeline
+    functions also accept explicit source/target/mesh objects, though, and
+    must not silently read settings or scan objects from another active scene.
+    Prefer the active scene when it contains every reference, then find a
+    scene containing every reference.  If two linked references belong to
+    disjoint scenes, fail explicitly instead of silently selecting the first
+    object's scene; continuing in that state can read one scene's settings
+    while mutating another scene's view layer.  Completely unlinked data
+    blocks retain the existing fallback behavior used by pure-data helpers.
+    """
+    refs = tuple(obj for obj in objects if obj is not None)
+    active = getattr(getattr(bpy, 'context', None), 'scene', None)
+    try:
+        scenes = list(bpy.data.scenes)
+    except (AttributeError, ReferenceError, RuntimeError, TypeError):
+        scenes = []
+    ordered = []
+    if active is not None:
+        ordered.append(active)
+    ordered.extend(scene for scene in scenes if scene is not active)
+    if refs:
+        # The active scene and the ordered data scenes are deliberately used
+        # for deterministic selection.  Objects can be linked to more than
+        # one scene, so membership must be intersected rather than inferred
+        # from the first reference.
+        memberships = []
+        for obj in refs:
+            owned = tuple(scene for scene in ordered
+                          if _scene_contains(scene, obj))
+            if owned:
+                memberships.append((obj, owned))
+
+        for scene in ordered:
+            if all(any(candidate is scene for candidate in owned)
+                   for _obj, owned in memberships) and len(memberships) == len(refs):
+                return scene
+
+        if len(memberships) >= 2:
+            labels = []
+            for obj, owned in memberships:
+                names = ', '.join(str(getattr(scene, 'name', '<scene>'))
+                                   for scene in owned)
+                labels.append('%s=[%s]' % (getattr(obj, 'name', '<object>'), names))
+            raise ValueError(
+                'Pipeline objects belong to different Blender scenes; '
+                'link all references to one scene before running this operation '
+                '(%s)' % '; '.join(labels))
+
+        # A single linked reference plus unlinked data is still resolvable;
+        # this preserves import/build helpers that operate before linking.
+        if memberships:
+            return memberships[0][1][0]
+    if fallback is not None:
+        return fallback
+    return active
+
+
+def _preserve_pose_context(function):
+    """Keep Blender's active object, selection and mode around pose solves.
+
+    The alignment helpers predate the shared pipeline boundary and each set
+    ``view_layer.objects.active``/Pose mode independently.  A failure in one
+    of the long GFA loops therefore used to leave the UI in Pose mode with a
+    different armature selected; hidden sources were also made visible by the
+    GFA preflight.  Keep the numerical solve unchanged while making its
+    context ownership explicit and rejecting a cross-scene source before any
+    operator runs.
+    """
+    @wraps(function)
+    def wrapped(src, *args, **kwargs):
+        view_layer = getattr(getattr(bpy.context, 'view_layer', None),
+                             'objects', None)
+        if view_layer is None or not any(candidate is src for candidate in view_layer):
+            raise RuntimeError(
+                'Pose alignment source is not available in the active view layer')
+        previous_active = getattr(view_layer, 'active', None)
+        previous_mode = getattr(previous_active, 'mode', 'OBJECT')
+        if previous_mode != 'OBJECT' and previous_active is not src:
+            raise RuntimeError(
+                'Cannot run pose alignment while %s is in %s mode'
+                % (getattr(previous_active, 'name', '<active object>'),
+                   previous_mode))
+        if previous_active is src and previous_mode == 'EDIT':
+            raise RuntimeError(
+                'Cannot run pose alignment while the source armature is in Edit mode')
+        selected = tuple(getattr(bpy.context, 'selected_objects', ()))
+        try:
+            hidden = bool(src.hide_get())
+        except (AttributeError, ReferenceError, RuntimeError):
+            hidden = None
+        try:
+            return function(src, *args, **kwargs)
+        finally:
+            # Mode changes are active-object scoped, so leave any temporary
+            # mode before restoring the caller's selection and active object.
+            current_active = getattr(view_layer, 'active', None)
+            if (current_active is not None
+                    and getattr(current_active, 'mode', 'OBJECT') != 'OBJECT'):
+                try:
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                except (RuntimeError, ReferenceError):
+                    pass
+            for obj in list(getattr(bpy.context, 'selected_objects', ())):
+                try:
+                    obj.select_set(False)
+                except (ReferenceError, RuntimeError):
+                    pass
+            for obj in selected:
+                try:
+                    if any(candidate is obj for candidate in view_layer):
+                        obj.select_set(True)
+                except (ReferenceError, RuntimeError):
+                    pass
+            try:
+                if (previous_active is not None
+                        and any(candidate is previous_active for candidate in view_layer)):
+                    view_layer.active = previous_active
+                else:
+                    view_layer.active = None
+            except (ReferenceError, RuntimeError):
+                pass
+            if previous_mode != 'OBJECT' and previous_active is not None:
+                try:
+                    if any(candidate is previous_active for candidate in view_layer):
+                        view_layer.active = previous_active
+                        bpy.ops.object.mode_set(mode=previous_mode)
+                except (RuntimeError, ReferenceError):
+                    pass
+            if hidden is not None:
+                try:
+                    src.hide_set(hidden)
+                except (ReferenceError, RuntimeError):
+                    pass
+    return wrapped
+
+
+def _scene_for_props(props, *objects, fallback=None):
+    """Resolve a PropertyGroup's owning scene before consulting UI context."""
+    owner = getattr(props, 'id_data', None) if props is not None else None
+    if owner is not None and hasattr(owner, 'objects'):
+        return owner
+    return _scene_for_objects(*objects, fallback=fallback)
+
+
+def _pipeline_snapshot_path(output_dir, label):
+    """Return the persistent scene snapshot used by a mutating pipeline run.
+
+    The PMX alignment stages edit the live Blender datablocks long before the
+    final exporter can fail.  Keep one small, explicit ``.blend`` recovery
+    point beside the requested output instead of relying on Blender's undo
+    stack (which is unavailable for background runs and does not reliably
+    cover direct RNA writes).
+    """
+    root = os.path.abspath(output_dir or OUT_DEFAULT)
+    if label == 'align_only':
+        root = os.path.join(root, 'mowas2')
+        filename = 'mowas2_align_backup.blend'
+    else:
+        filename = 'mowas2_auto_backup.blend'
+    os.makedirs(root, exist_ok=True)
+    return os.path.join(root, filename)
+
+
+def _restore_pipeline_snapshot(snapshot, original_filepath):
+    """Restore a pre-operation snapshot and retain the user's file path.
+
+    Opening a blend file is the only Blender API that restores deleted IDs,
+    shared datablocks, armature rest/pose data, and arbitrary custom
+    properties as one unit.  If the source scene was already saved, write the
+    restored in-memory state back to that same path so the failure does not
+    strand the user in the temporary backup file.  Untitled scenes have no
+    path that can be restored; in that case the recovered snapshot remains the
+    active file and is reported by the caller.
+    """
+    if not snapshot or not os.path.isfile(snapshot):
+        raise RuntimeError('pipeline snapshot is unavailable: ' + str(snapshot))
+    result = bpy.ops.wm.open_mainfile(
+        filepath=os.path.abspath(snapshot), load_ui=False, use_scripts=False)
+    if isinstance(result, set) and 'FINISHED' not in result:
+        raise RuntimeError('Blender rejected pipeline snapshot restore')
+    original_filepath = str(original_filepath or '')
+    if original_filepath:
+        target = os.path.abspath(original_filepath)
+        save_result = bpy.ops.wm.save_as_mainfile(filepath=target, copy=False)
+        if isinstance(save_result, set) and 'FINISHED' not in save_result:
+            raise RuntimeError('Blender rejected restored scene save')
+        current = os.path.normcase(os.path.abspath(bpy.data.filepath))
+        if current != os.path.normcase(target):
+            raise RuntimeError(
+                'restored scene path changed unexpectedly: %s' % bpy.data.filepath)
+    return os.path.abspath(bpy.data.filepath or snapshot)
+
+
+@contextmanager
+def _pipeline_scene_transaction(output_dir, label):
+    """Rollback live scene mutations when an alignment/export run fails.
+
+    The snapshot is deliberately kept after success as a user-visible
+    pre-operation recovery point.  Generation/export files still use their
+    own staging transaction; this guard covers Blender scene state only.
+    """
+    original_filepath = str(getattr(bpy.data, 'filepath', '') or '')
+    snapshot = None
+    try:
+        snapshot = _pipeline_snapshot_path(output_dir, label)
+        result = bpy.ops.wm.save_as_mainfile(filepath=snapshot, copy=True)
+        if isinstance(result, set) and 'FINISHED' not in result:
+            raise RuntimeError('Blender rejected pipeline scene snapshot')
+        print('[transaction] snapshot:', snapshot)
+    except Exception as error:
+        # These entry points mutate the live scene before the exporter has a
+        # chance to validate or commit its output.  Continuing without a
+        # snapshot would turn a recoverable export error into permanent scene
+        # contamination, so fail closed before yielding to the operation.
+        raise RuntimeError(
+            'Pipeline scene snapshot could not be created; operation aborted: '
+            + str(error)) from error
+    try:
+        yield snapshot
+    except BaseException as operation_error:
+        if snapshot is None:
+            raise
+        try:
+            restored = _restore_pipeline_snapshot(snapshot, original_filepath)
+            print('[transaction] restored pre-operation scene:', restored)
+        except BaseException as recovery_error:
+            raise RuntimeError(
+                'Pipeline failed and scene rollback was incomplete; '
+                'recover manually from %s (%s)' % (snapshot, recovery_error)
+            ) from operation_error
+        raise
+
+
+def _transactional_pipeline_entry(function):
+    """Wrap a mutating public pipeline entry without changing its API."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        output_dir = kwargs.get('output_dir')
+        if output_dir is None and args:
+            output_dir = args[0]
+        with _pipeline_scene_transaction(output_dir, function.__name__):
+            return function(*args, **kwargs)
+    return wrapped
 
 OUT_DEFAULT = os.path.join(os.path.expanduser('~'), 'Desktop')  # 默认输出=用户桌面, 面板可改
 GROUND_Z = -0.07  # 样本 skin 网格脚底高度（贴地基准）
@@ -61,18 +337,42 @@ GOH_IK_UPDOWN_MULTIPLIER = 1.0
 # 会把指根从腕部推开 ~1 单位 → 手掌腕部与手臂"接不上"。钳制后
 # 手掌跟随腕部，残余长度差由蒙皮渐变吸收，优先保证连续。
 GOH_HAND_RATIO_CLAMP = (0.85, 1.15)
-# Diagnostic/compatibility gate: direct child-bone translation can tear MMD
-# wrist seams. Runtime tests may disable it; the production default is selected
-# after geometry and target-anchor validation below.
-GOH_DIRECT_MMD_WRIST_REANCHOR = False
+# Standard MMD arm joints are solved against the immutable GOH rest anchors.
+# Re-anchor the wrist after segment-length scaling so Arm/Elbow/Wrist all land
+# on hand1/hand2/hand_rot1; the later spatial forearm pass keeps the mesh seam
+# continuous.  Runtime probes show only floating-point residual movement.
+GOH_DIRECT_MMD_WRIST_REANCHOR = True
+# The GOH foot1/foot2 landmarks are intentionally wider than many standard
+# MMD bodies.  Keep the precise X/Z solve, but only close 35% of the lateral
+# Y gap for Leg/Knee roots; the remaining width is handled by the frozen mesh
+# curve controls.  This prevents the source bones from becoming splayed while
+# retaining a deterministic, side-correct alignment.
+STANDARD_MMD_LEG_LATERAL_REANCHOR = 0.15
 
 # GOH 版 (v10): 默认目标骨架 = GFA 长臂模板 (agf_feitusa.mdl 复制, 前臂
 # 6.268/手 5.257, 与 GOH 动画 hand2l=6.268 一致); 旧 goh_skin.mdl (agit_yelan
 # 复制, 短臂 5.38/4.51) 保留在 samples/ 供 GOH_GFA_LONGARM=False 时手动选用。
 GOH_DEFAULT_MDL = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                'samples', 'goh_skin_gfa.mdl')
-GOH_ROUTE_MDL = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             'samples', 'goh_skin.mdl')
+# GOH route rest. Measured 2026-09-18 against the real animation set in
+# resource\properties\animation\human:
+#   * long-arm template  == vanilla agf_feitusa.mdl  (upper 6.2681, fore 5.2574)
+#   * short-arm template == samples\goh_skin.mdl     (upper 5.3828, fore 4.5149)
+# Driving the long-arm rest with GOH .anm reproduces the forearm length exactly
+# (fore_ratio 1.0000). Driving the short-arm rest stretches the forearm by
+# 8-9% (1.0803 / 1.0914), which pushes the elbow off the modelled crease.
+# Surface-continuity metric (extra dihedral kink vs rest, worst over 4 real
+# animations, lower is smoother):
+#       region      vanilla long-arm     t7 short-arm export
+#       upper arm   2.05 / 0.01          15.50 / 18.04
+#       elbow       7.68 / 14.21         54.88 / 70.44
+#       shoulder    9.88 / 9.30           9.86 / 11.57
+# The shoulder is effectively identical, so the visible "bent upper arm" and
+# "crushed arm ends" came from the short rest, not from the shoulder work.
+# The short template stays bundled for explicit selection of a short-arm skin.
+GOH_SHORT_ARM_MDL = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 'samples', 'goh_skin.mdl')
+GOH_ROUTE_MDL = GOH_DEFAULT_MDL
 MOWAS2_ROUTE_MDL = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 'samples', 'MOWAS2.mdl')
 
@@ -119,6 +419,7 @@ FORCE_OPAQUE_HARD_KW = (
 FORCE_ALPHA_BLEND_KW = (
     'panst',
     'eyeline', 'eyelash', 'lash', 'hitomi', 'mayuge', 'pupil', 'brow',
+    'noseline', 'head_nose@',
 )
 
 # alpha-test 镂空类 (blend test + alpharef 127 + alphatocoverage, 无 0x0002):
@@ -228,7 +529,8 @@ def _tex_has_alpha(img_path, thresh=250):
 
 
 def png_to_tga(img_path, tga_path, soften=False, fill_black=False,
-                return_profile=False):
+                return_profile=False, fill_fringe=False, dilate_alpha=0,
+                flip_green=False, pack_normal_ag=False):
     """Write the shared GEM2 type-2 BGRA32 TGA representation.
 
     This compatibility entry point keeps the human pipeline API stable while
@@ -237,7 +539,9 @@ def png_to_tga(img_path, tga_path, soften=False, fill_black=False,
     return image_file_to_tga(
         img_path, tga_path, soften=soften, fill_black=fill_black,
         return_profile=return_profile, alpha_scale=TIGHT_ALPHA_SCALE,
-        alpha_lift=TIGHT_ALPHA_LIFT)
+        alpha_lift=TIGHT_ALPHA_LIFT, fill_fringe=fill_fringe,
+        dilate_alpha=dilate_alpha, flip_green=flip_green,
+        pack_normal_ag=pack_normal_ag)
 
 
 def _fill_black_alpha(px, thresh=0.5, max_iter=48):
@@ -245,10 +549,14 @@ def _fill_black_alpha(px, thresh=0.5, max_iter=48):
     return fill_black_alpha(px, thresh=thresh, max_iter=max_iter)
 
 
-def _is_force_opaque_alpha(name):
+def _is_force_opaque_alpha(name, preserve_hair_opacity=True):
     """返回贴图/材质名是否属于 120 测试版的强制不透明类别。"""
     base = os.path.splitext(os.path.basename(name or ''))[0].casefold()
-    return any(kw.casefold() in base for kw in FORCE_OPAQUE_ALPHA_KW)
+    keywords = FORCE_OPAQUE_ALPHA_KW
+    if not preserve_hair_opacity:
+        keywords = tuple(kw for kw in keywords
+                         if kw not in ('hair', 'toufa', '髪', '头发'))
+    return any(kw.casefold() in base for kw in keywords)
 
 
 def _is_force_alpha_blend(name):
@@ -305,7 +613,7 @@ _SCLERA_LAYER_KW = (
     '白目', '眼白',
 )
 _EYE_SHADOW_LAYER_KW = (
-    'eyeshadow', 'eye_shadow', 'eye shadow', '瞳影', '眼影',
+    'eyeshadow', 'eye_shadow', 'eye shadow', 'eyekage', '瞳影', '眼影',
 )
 _EYE_LID_LAYER_KW = (
     'eyeslid', 'eye_lid', 'eye lid', 'eyelid', '眼睑', '眼皮',
@@ -332,6 +640,48 @@ def _is_eye_lid_layer(name):
     return _kw_hit(name, _EYE_LID_LAYER_KW)
 
 
+def _is_eye_render_layer(name):
+    """Return True for facial layers that must be drawn after hair cards."""
+    value = (name or '').casefold()
+    return (_is_pupil_layer(value)
+            or _is_sclera_layer(value)
+            or _is_eye_shadow_layer(value)
+            or _is_eye_lid_layer(value)
+            or _kw_hit(value, ('eyeline', 'eyelash', 'lash', 'mayuge',
+                               'brow', '眉', '睫')))
+
+
+def _order_game_material_indices(mesh, indices):
+    """Place base meshes first, eye layers after hair, and clothes last.
+
+    GEM2 consumes PLY MESH blocks in file order. Keeping depth testing enabled
+    means the eye must be a later block than hair, while clothing/accessories
+    still need to remain later than the eye. Relative order inside each group
+    is preserved so existing exports remain deterministic.
+    """
+    from .close_fit import LAYER_DRAW_RANK, eye_draw_rank, layer_kind
+
+    base = []
+    eyes = []
+    outer = []
+    for index in indices:
+        material = mesh.materials[index] if 0 <= index < len(mesh.materials) else None
+        semantic = str(material.get(
+            'mowas2_material_semantic_name', material.name)
+            if material else '')
+        if _is_eye_render_layer(semantic):
+            eyes.append(index)
+        elif material is not None and layer_kind(material):
+            outer.append(index)
+        else:
+            base.append(index)
+    eyes.sort(key=lambda index: (
+        eye_draw_rank(mesh.materials[index]), index))
+    outer.sort(key=lambda index: (
+        LAYER_DRAW_RANK.get(layer_kind(mesh.materials[index]), 9), index))
+    return base + eyes + outer
+
+
 def _is_gfa_pupil_overlay(material_name, diffuse_name):
     """Match the Eyes+/eyeblend soft-alpha iris overlay."""
     diffuse = os.path.splitext(os.path.basename(diffuse_name or ''))[0]
@@ -349,15 +699,27 @@ def _is_pupil_layer(name):
     return value in _PUPIL_LAYER_EXACT or _kw_hit(value, _PUPIL_LAYER_KW)
 
 
+def _is_highlight_overlay(name):
+    """Separate transparent highlight layers from solid hair/base atlases."""
+    value = os.path.splitext(os.path.basename(name or ''))[0].casefold()
+    return (bool(re.search(r'(?:^|[_ .-])(?:hi|highlight|highlights)(?:$|[_ .-])', value))
+            or value in ('eyehi',) or '高光' in value or 'ハイライト' in value)
+
+
 def _material_alpha_mode(material_name, diffuse_name, texture_mode,
-                         has_alpha=False):
+                         has_alpha=False, preserve_hair_opacity=True,
+                         alpha_test=None, scene=None):
     """Refine a texture-level alpha plan with material semantics.
 
     Textures are converted once and can be shared by several materials. Sclera
     stays opaque, while a pupil layer uses the image's actual alpha fact rather
     than inheriting filename-based opaque/test classification.
     """
+    if alpha_test is None:
+        alpha_test = _goh_alpha_test_mode(scene)
     semantic = material_name or ''
+    if has_alpha and (_is_highlight_overlay(semantic) or _is_highlight_overlay(diffuse_name)):
+        return 'test' if alpha_test else 'blend'
     if _is_sclera_layer(semantic):
         return 'none'
     if _is_eye_shadow_layer(semantic):
@@ -370,11 +732,11 @@ def _material_alpha_mode(material_name, diffuse_name, texture_mode,
     if (_is_force_opaque_hard(semantic)
             or _is_force_opaque_hard(diffuse_name)):
         return 'none'
-    if (_is_force_opaque_alpha(semantic)
-            or _is_force_opaque_alpha(diffuse_name)):
+    if (_is_force_opaque_alpha(semantic, preserve_hair_opacity)
+            or _is_force_opaque_alpha(diffuse_name, preserve_hair_opacity)):
         tight = (_kw_hit(semantic, ('tight', 'bodytights'))
                  or _kw_hit(diffuse_name, ('tight', 'bodytights')))
-        if tight and _goh_alpha_test_mode() and has_alpha:
+        if tight and alpha_test and has_alpha:
             return 'test'
         return 'none'
     return texture_mode
@@ -417,12 +779,17 @@ def detect_source_mode(tgt=None, src=None):
     ``src``，否则才回退到场景扫描。
     """
     if src is None:
-        arms = [o for o in bpy.data.objects
+        scene = _scene_for_objects(tgt)
+        pool = list(scene.objects) if scene is not None else list(bpy.data.objects)
+        arms = [o for o in pool
                 if o.type == 'ARMATURE' and o is not tgt]
         src = max(arms, key=lambda a: len(a.data.bones)) if arms else None
     if src is None:
         print('[tex] source mode: kk (未找到源骨架，兼容旧场景默认)')
         return 'kk'
+    if (src.get('gem2_source_game') == 'nz'
+            and str(src.get('gem2_alignment_profile', '')).startswith('hs2-v')):
+        return 'kk'  # Explicit shared solver profile, not an MMD name guess.
     names = [b.name.casefold() for b in src.data.bones]
     cf = sum(1 for n in names if n.startswith('cf_'))
     cfs = sum(1 for n in names if n.startswith('cf_s_'))
@@ -464,102 +831,598 @@ def _has_standard_mmd_shoulder_chain(src):
     return True
 
 
-STANDARD_MMD_SHOULDER_WIDTH_FACTOR = 0.85
-STANDARD_MMD_SHOULDER_TUNE_VERSION = 1
-STANDARD_MMD_SHOULDER_ANIM_WEIGHT_VERSION = 9
+# Match the accepted v20 source-width baseline after Blender restarts.
+STANDARD_MMD_SHOULDER_WIDTH_FACTOR = 1.0
+# The supplied 1_anim_idle_gun.anm opens hand1 shoulders by about 15.2% at frame 0.
+STANDARD_MMD_ANIMATION_SHOULDER_WIDTH_DEFAULT = 0.868
+# 6 = after the four-stage geometry chain-map experiment was reverted.
+# 12 = standard PMX torso-height scaling no longer carries the shoulder-width
+#      compensation through the root/upper-body chain.
+STANDARD_MMD_SHOULDER_TUNE_VERSION = 12
+STANDARD_MMD_SHOULDER_SCALE_POLICY = 'torso_height_only_shoulder_target_v2'
+STANDARD_MMD_WRIST_SCALE_VERSION = 2
+# KK v34 keeps continuous arm geometry and the original arm/clavicle weights.
+STANDARD_MMD_SHOULDER_ANIM_WEIGHT_VERSION = 34
+KK_ARM_DEFORM_VERSION = 1
+# Standard PMX: anatomical endpoints and shoulder measurement for shorter chains.
+STANDARD_MMD_ARM_ALIGNMENT_VERSION = 2
+# Standard PMX: preserve arm mass; pair shoulder clavicle with the same side.
+STANDARD_MMD_SHOULDER_SUPPORT_VERSION = 29
+ELBOW_WEIGHT_BLEND_VERSION = 1
+CHEST_ARM_PEEL_VERSION = 1
+# v7 skips chest/torso verts that arm remaps were dragging.
+# v6 restores t7/workshop v1: scale elbow→wrist onto hand2→hand_rot1,
+# but keep source hand length beyond the wrist. v5 hard-mapped the palm
+# onto GOH palm3 and twisted 妮基塔 (t16 vs t7). Frozen <7 rebuild.
+MMD_FOREARM_RETARGET_VERSION = 7
+# v4: MMD must NOT world-place fingers onto GOH palm3. t7 (good) skipped
+# the whole hand-chain scale on the short rest; t16 opened that gate on
+# the long rest and the palm mesh was reshaped/twisted. Joints still
+# snap (Elbow/hand2, Wrist/hand_rot1). Frozen <4 rebuild.
+MMD_HAND_CHAIN_UNSCALED_VERSION = 4
+# v2: Elbow↔hand2 both endpoints (animation rest). Wrist HEAD only —
+# scaling Wrist onto hand_rot1.tail collapses finger children. Frozen
+# snapshots below this rebuild once.
+GOH_ARM_BONE_ENDS_VERSION = 6
+# Elbow/Wrist stay on GOH. Arm stays on hand1 (plan-C narrow during freeze)
+# so in-game width follows the old clavicle/hand1 mix, not a mid-arm pivot.
+# Vertex crease stretch cut a triangle; keep the helper off.
+ELBOW_SHARE_VERSION = 6
+ELBOW_SHARE_BLEND = 0.20
+ELBOW_SHARE_CAP = 0.10
+ELBOW_SHARE_ENABLED = False
+SHOULDER_NARROW_RATIO_DEFAULT = 0.70
+# KK sits the shoulder pad a little above the arm pivot (0.32 of the
+# clavicle-hand1 gap). Standard MMD used to lift ShoulderP by up to 0.75,
+# which reads as a shrug versus t2. Match the KK pad line.
+STANDARD_MMD_SHOULDER_PAD_BLEND = 0.32
+STANDARD_MMD_SHOULDER_HEIGHT_VERSION = 3
+STANDARD_MMD_TORSO_CHEST_LIFT_SCALE = 0.40
+STANDARD_MMD_TORSO_CHEST_LIFT_MAX = 0.85
+STANDARD_MMD_TORSO_WAIST_SHARE = 0.70
+STANDARD_MMD_TORSO_NECK_FOLLOW = 0.95
+STANDARD_MMD_TORSO_NECK_EXTRA = 0.22
+STANDARD_MMD_TORSO_CENTER_EXTRA = 0.22
+# KK 系改进移植：标准四级 MMD 的肩线目标同样取「上臂枢轴→锁骨线」的**比例**，
+# 不再直接等于锁骨全高 —— 拉满锁骨高度就是 KK 分支注释里点名的
+# "permanent shrug（永久耸肩）"。0.32 与 KK 分支同值，可独立调。
+STANDARD_MMD_PAD_CLAVICLE_FRACTION = 0.32
+# 标准四级 MMD 分支的「上臂/肩部几何通道」总开关。
+# False = 全部停掉：goh_retarget_mmd_forearm_geometry([5.1])、
+# goh_share_elbow_stretch_geometry([5.12])、
+# goh_retarget_standard_mmd_upper_arm_geometry([5.15])、
+# goh_adjust_shoulder_height_geometry —— 这四个是标准分支专属的几何重定位，
+# 实测把上臂搞成麻花。停掉后按 KK 分支的做法重构（KK 没有这些通道，
+# 只靠 goh_tune_kk_upper_chest 的肩线/胸链姿势 + 共用的权重通道）。
+# 只影响非 KK 源；KK 分支不受影响。
+STANDARD_MMD_ARM_SHOULDER_ENABLED = False
+# 标准 MMD 源的「抬臂到 T-pose」是否按规范 T-pose 归一：
+#   True  = 水平方向取骨架肩线的正侧向 + 绕臂轴滚转归一（肘落在肩-腕连线的
+#           水平面内、左右同向）。这是 2026-09-20 修标准分支上臂麻花的改动。
+#   False = 回到旧行为（只把 shoulder->wrist 压到水平，方向沿用源投影）。
+# 只走 lift_arms_to_tpose，即只有非 T-pose 源会用到；KK 源永不进入。
+STANDARD_MMD_TPOSE_CANONICAL = True
+# Frozen standard-PMX geometry must carry this contract before full export.
+STANDARD_MMD_DEFORM_SEGMENTS_VERSION = 18
+# KK skipped GFA root width scale, then optionally thickened UpperBody2
+# (ik_updown) in XY at freeze. Standard PMX needs the same idea for the
+# whole upper column (torso + neck + head) so it matches hip bulk; Z stays
+# put so the shoulder-height tune is not undone.
+UPPER_BODY_XY_THICK_VERSION = 1
+UPPER_BODY_XY_THICK_MIN = 1.0
+UPPER_BODY_XY_THICK_MAX = 1.08
+# Garment follow for the upper-body sliders (ik_updown width / upper XY).
+# KK exports keep stable slot tokens, so a dictionary gives a strong prior;
+# when the name is unknown the measured clearance between the garment and the
+# body decides.  Tight garments must expand by exactly the same amount as the
+# skin, loose ones keep their own flare and only follow part way.
+CLOTH_TIGHT_KW = (
+    'bra', 'brassiere', 'leotard', 'bodytights', 'bodysuit', 'bodystocking',
+    'tights', 'panst', 'pantyhose', 'garter', 'garters', 'swim', 'mizugi',
+    'tank', 'tight', 'shirt', 'blouse', 'sailor', 'sweater', 'jersey',
+    'vest', 'inner', 'undershirt', 'camisole', 'corset', 'bustier',
+    'uniform', 'suit', 'tops', 'clothestop', 'clothesTop',
+    'レオタード', 'ボディタイツ', 'ボディスーツ', 'ブラ', 'パンスト',
+    '水着', 'インナー', 'シャツ', 'セーラー', 'セーター', '制服',
+    '紧身', '貼身', '内衣', '衬衣', '衬衫', '水手', '制服', '泳',
+)
+CLOTH_LOOSE_KW = (
+    'coat', 'cape', 'cloak', 'poncho', 'cardigan', 'hoodie', 'dress',
+    'gown', 'apron', 'kimono', 'yukata', 'mantle', 'robe', 'parka',
+    'overcoat', 'trench', 'windbreaker', 'jacket', 'skirt', 'onepiece',
+    'コート', 'ケープ', 'マント', 'ワンピース', 'ドレス', '着物',
+    '浴衣', 'ローブ', 'スカート',
+    '外套', '斗篷', '披风', '连衣裙', '礼服', '和服', '大衣', '裙',
+)
+# Median garment->body clearance, as a fraction of the mesh bounding-box
+# diagonal.  Below CLOTH_FIT_TIGHT the garment is painted on the skin.
+CLOTH_FIT_TIGHT = 0.012
+CLOTH_FIT_LOOSE = 0.032
+CLOTH_GAIN_TIGHT = 1.0
+CLOTH_GAIN_SEMI = 0.72
+CLOTH_GAIN_LOOSE = 0.38
+CLOTH_FIT_SAMPLE_LIMIT = 3000
+# Shoulder-blade guard: hand1/2 weight that sits on the torso inboard of the
+# shoulder joint has to go back to the clavicle (or the chest).  Measured on a
+# real KK run: vertices on the shoulder blade / upper back carried 41% hand1
+# and 48% clavicle, so a 45-degree arm swing dragged the whole blade by 0.46.
+SHOULDER_BLADE_GUARD_VERSION = 4
+# s is the lateral offset normalised so the shoulder joint is 1.0.  The
+# deltoid / arm shell lives at s >= 0.80; below SHOULDER_BLADE_GUARD_MEDIAL a
+# vertex is on the torso (blade / back / chest) and hand1 there is a bug.
+# Measured on a real KK run: a radial or geodesic capsule FAILS to protect the
+# deltoid without also protecting the blade, because in the frozen A-pose the
+# arm lies against the torso. The medial gate alone is the reliable test.
+SHOULDER_BLADE_GUARD_MEDIAL = 0.80
+SHOULDER_BLADE_GUARD_CLEAR = 0.70
+SHOULDER_BLADE_GUARD_FADE = 0.12
+# hand1 kept on guarded vertices, so the shoulder line still breathes.
+SHOULDER_BLADE_GUARD_KEEP = 0.10
+SHOULDER_BLADE_GUARD_DEEP_MEDIAL = 0.75
+SHOULDER_BLADE_GUARD_ARM_RADIAL = 0.42
+SHOULDER_BLADE_GUARD_GEODESIC = 0.18
+SHOULDER_BLADE_GUARD_GEO_FADE = 0.15
+# hand1 kept on guarded vertices, so the shoulder line still breathes.
+SHOULDER_BLADE_GUARD_KEEP = 0.12
+SHOULDER_BLADE_GUARD_DEEP_MEDIAL = 0.75
+# Shoulder girdle: a hard clavicle/hand1 boundary reads as several short rigid
+# segments instead of one deltoid.  Laplacian-smooth the pair across the seam
+# only -- it must not spread hand1 onto the blade, so ik_updown is excluded
+# and the band is narrow.
+SHOULDER_GIRDLE_SMOOTH_VERSION = 4
+SHOULDER_GIRDLE_SMOOTH_PASSES = 2
+SHOULDER_GIRDLE_SMOOTH_BAND = 0.28
+# Shoulder-tip tuck: the deltoid apex (the visible "shoulder tip") is dominated
+# by clavicle, whose rest pose is the lateral/high acromion.  Shifting a tunable
+# fraction of that clavicle onto hand1 (the upper arm, which sits inferior and
+# slightly medial to the acromion) pulls the tip inward and a touch down while
+# it still follows the arm -- unlike pushing it to ik_updown/body, which would
+# freeze the tip to the chest.  Mass on {clavicle, hand1, hand2} is preserved
+# per vertex, so no new bone is introduced and no vertex moves.
+SHOULDER_TIP_TUCK_VERSION = 1
+SHOULDER_TIP_TUCK_AMOUNT = 0.35
+SHOULDER_TIP_TUCK_KEEP = 0.45
+SHOULDER_TIP_TUCK_MEDIAL_LO = 0.85
+SHOULDER_TIP_TUCK_MEDIAL_HI = 1.40
+SHOULDER_TIP_TUCK_U_LO = -0.15
+SHOULDER_TIP_TUCK_U_HI = 0.45
+SHOULDER_TIP_TUCK_RADIAL = 2.6
+SHOULDER_TIP_TUCK_H2_SHARE = 0.30
+# Shoulder round: the girdle only relaxes the *seam* where no single bone owns
+# the vertex, so a clavicle-dominant cap or a hand1-dominant shaft can still
+# read flat/boxy.  This pass smooths the WHOLE {clavicle, hand1, hand2} cap
+# field with a wide, cap-centred falloff (no seam mask) to round the outward
+# deltoid silhouette -- the "old round shoulder".  ik_updown/body stay out
+# (folding the chest in would spread hand1 onto the blade), no vertex moves,
+# mass on the three bones is preserved per vertex.  strength 0 = off.
+SHOULDER_ROUND_VERSION = 2
+# 老版本没有这条通道；默认关闭(0.0)，使肩周基线 = 老版。想额外圆润再把强度拉起来。
+SHOULDER_ROUND_STRENGTH = 0.0
+SHOULDER_ROUND_PASSES = 3
+# Share window forced at the elbow so the crease band keeps its width.
+ELBOW_CREASE_BRACE_VERSION = 1
+ELBOW_CREASE_BRACE_MIN = 0.22
+ELBOW_CREASE_BRACE_CENTER = 0.94
+ELBOW_CREASE_BRACE_HALF = 0.24
+# Upper arm: a bowed medial axis reads as a bent arm / extra joint.
+UPPER_ARM_STRAIGHTEN_VERSION = 3
+UPPER_ARM_STRAIGHTEN_MIN_BOW = 0.12
+UPPER_ARM_STRAIGHTEN_MAX_SHIFT = 0.45
+UPPER_ARM_STRAIGHTEN_BINS = 24
+# Legacy marker: an older session copied the Plan-C clone into the animation
+# target. GOH ANM is keyed to the original rest, so that commit made playback
+# wider than vanilla GOH. Kept only so those scenes can be restored.
+NARROW_TARGET_COMMIT_VERSION = 1
 STANDARD_MMD_ELBOW_WEIGHT_VERSION = 3
-STANDARD_MMD_ARM_SEGMENT_VERSION = 1
+STANDARD_MMD_ARM_SEGMENT_VERSION = 2
 # Axial upper-arm stretch was visually too long and split the elbow
 # texture; keep the helper for diagnostics but do not auto-apply.
 STANDARD_MMD_ARM_SEGMENT_ENABLED = False
 STANDARD_MMD_ARM_WAIST_VERSION = 1
-KK_SHOULDER_TUNE_VERSION = 5
+# Foot grounding v2 keeps meaningful ankle descendants on one rigid
+# transform, preventing the weighted lift from shortening the sole or pinching
+# the instep.
+# v3 feathers that rigid lift into the calf.  A KK lower leg measures ~9%
+# short of the GOH rest (measured: source Ankle 2.01 vs target foot3 1.24),
+# so grounding used to translate the ankle descendants alone and tore the
+# calf off the foot.  The lift is now shared with the calf through a C1 ramp
+# that is 1 at the ankle and 0 at the knee, so the leg stays continuous while
+# the calf surface and the foot keep every modelled detail.
+FOOT_NORMALIZATION_VERSION = 3
+# Ramp shape above the ankle. >1 keeps the correction near the joint instead
+# of bowing the whole calf; the smoothstep keeps the slope zero at both ends.
+FOOT_BRIDGE_EXP = 1.6
+FOOT_BRIDGE_MIN_LEG_WEIGHT = 0.10
+KK_SHOULDER_TUNE_VERSION = 9
+# KK/KKS 肩颈骨线（骨架层）：源内侧肩根 cf_d_shoulder 抬向目标锁骨线的比例。
+# 0.32 = 老版本（workshop 3799531858）原值：肩垫只略高于臂枢轴 → 圆润肩型。
+# 前几轮被我误改成 0.45，把肩根抬太高 → "两边高、中间略低"(M-dip)、方肩。
+KK_SHOULDER_PAD_CLAVICLE_FRACTION = 0.32
+# 硬下限：肩线绝不低于"上臂骨 hand1 + 此值"。若锁骨线本就低于上臂骨，
+# 纯比例会把肩线压到上臂骨以下 → 两侧显得更高、中间更低。
+KK_SHOULDER_PAD_MIN_ABOVE_ARM = 0.06
+# 胸骨补高比例。老版本是 0.40；这里**保持现状 0.60**，因为用户要求"不改变躯体
+# 中段比例"——中段（腰→胸 0.30/0.65/1.00 分摊 + 颈/头 0.80 跟随）与当前一致，
+# 只把肩（上面的 pad fraction）改回老版值。若也想要老版中段，把它改回 0.40。
+KK_CHEST_LIFT_SCALE = 0.60
 KK_COLLAR_SOFTEN_VERSION = 1
+# Plan-C attach='blend' geometry contract. v2 pins the elbow/wrist/hand chain
+# to the reference rest and lets only the upper arm absorb the narrowing.
+# v4 = v2 algorithm after the v3 length-preserving hand1 experiment.
+NARROW_BLEND_ATTACH_VERSION = 4
+# Never pull a clavicle root closer to the midline than this fraction of its
+# original lateral offset, so an aggressive narrow ratio cannot drag the
+# shoulder cap into the neck.
+NARROW_CLAVICLE_MIN_HALF_FRACTION = 0.55
+# Plan-C narrow shoulder: least-squares clavicle/hand1 split so the blended
+# skin pivot reproduces a rigid rotation about the FROZEN shoulder joint.
+# Self-disabling when the mesh was not narrowed (delta 0 -> share 1.0).
+MOWAS2_NARROW_PIVOT_FIT_VERSION = 1
+# Rotation basis for that fit, as (axis_kind, degrees, weight). A lateral
+# pivot offset is invisible to forward swing (offset parallel to the axis),
+# so abduction and twist must dominate the fit.
+NARROW_PIVOT_FIT_BASIS = (
+    ('abduct', 60.0, 1.0),
+    ('twist', 40.0, 0.7),
+    ('forward', 45.0, 0.3),
+)
+# Bound-mesh deform repair: banana upper arm, shaved wrist, blocky
+# outer shoulder. Independent of STANDARD_MMD_SHOULDER_ANIM_WEIGHT_VERSION
+# so already-bound scenes can receive it without a PMX rebuild.
+MOWAS2_ARM_SHOULDER_DEFORM_VERSION = 1
+
+
+def _goh_animation_shoulder_width(scene=None):
+    """Compensation for the selected animation frame-0 shoulder span."""
+    scene = scene or bpy.context.scene
+    props = getattr(scene, 'mowas2_props', None)
+    try:
+        value = float(getattr(props, 'goh_animation_shoulder_width',
+                                STANDARD_MMD_ANIMATION_SHOULDER_WIDTH_DEFAULT))
+    except Exception:
+        value = STANDARD_MMD_ANIMATION_SHOULDER_WIDTH_DEFAULT
+    return max(0.70, min(1.10, value))
+
+
+def _standard_mmd_source_shoulder_width(scene=None):
+    scene = scene or bpy.context.scene
+    props = getattr(scene, 'mowas2_props', None)
+    return float(getattr(props, 'goh_standard_source_shoulder_width', 1.0))
+
+
+def _standard_mmd_torso_settings(scene=None):
+    scene = scene or bpy.context.scene
+    props = getattr(scene, 'mowas2_props', None)
+    return {
+        'mode': str(getattr(props, 'goh_standard_torso_mode', 'AUTO')),
+        'bulk': float(getattr(props, 'goh_standard_torso_bulk', 1.0)),
+        'lift': bool(getattr(props, 'goh_standard_torso_lift', True)),
+        'lift_strength': float(getattr(props, 'goh_standard_torso_lift_strength', 1.0)),
+    }
+
+
+def _standard_mmd_torso_pose_signature(scene=None):
+    settings = _standard_mmd_torso_settings(scene)
+    return json.dumps({k: settings[k] for k in ('lift', 'lift_strength')}, sort_keys=True)
+
+
+def _standard_mmd_neck_profile_settings():
+    # v11-v13 surface reconstruction is withdrawn. Keep a stable manifest /
+    # freshness signature so already frozen meshes must be rebuilt once.
+    return {'policy': 'source_skinning_only', 'enabled': False}
+
+
+def _standard_mmd_neck_profile_signature():
+    return json.dumps(_standard_mmd_neck_profile_settings(), sort_keys=True)
+
+
+def goh_shape_standard_mmd_neck_profile(mesh, src, tgt):
+    """Stamp the standard pose without reconstructing the neck surface.
+
+    Source meshes may contain overlapping, separately tessellated skin pieces.
+    A per-piece height reconstruction/diffusion cannot preserve their overlap.
+    Keep the result of the existing source-bone solve for every piece instead.
+    """
+    if detect_source_mode(src=src, tgt=tgt) != 'mmd':
+        return {'changed': 0, 'reason': 'not standard MMD'}
+    signature = _standard_mmd_neck_profile_signature()
+    previous = mesh.get('mowas2_neck_profile_settings')
+    if previous is not None and previous != signature:
+        raise RuntimeError('旧颈肩几何修正已撤回，请从原 PMX 重新执行步骤3。')
+    details = {'changed': 0, 'policy': 'source_skinning_only',
+               'head_lift': 0.0, 'root_lift': 0.0}
+    mesh['mowas2_neck_profile_settings'] = signature
+    mesh['mowas2_neck_profile_details'] = json.dumps(details, sort_keys=True)
+    mesh['mowas2_neck_profile_root_lift'] = 0.0
+    mesh['mowas2_neck_profile_head_lift'] = 0.0
+    return details
+
+
+def _capture_standard_mmd_source_regions(mesh, src):
+    """Keep anatomical weights before casting and animation weight rewrites."""
+    roles = {}
+    for group in mesh.vertex_groups:
+        bone = src.data.bones.get(group.name)
+        names = []
+        while bone is not None:
+            names.append(resolve_pmx_bone(bone.name) or bone.name)
+            bone = bone.parent
+        neck = 'Neck' in names and ('Head' not in names or names.index('Neck') < names.index('Head'))
+        targets = dict(next((GFA_TO_GEM2_TARGET[n] for n in names if GFA_TO_GEM2_TARGET.get(n)), []))
+        roles[group.index] = {
+            'neck': 1.0 if neck else 0.0,
+            'body': targets.get('body', 0.0),
+            'head': targets.get('head', 0.0) if not neck else 0.0,
+            'torso': targets.get('ik_updown', 0.0) + .7*targets.get('ik_leftright', 0.0),
+            'clavicle': targets.get('clavicle_left', 0.0) + targets.get('clavicle_right', 0.0),
+            'arm': sum(w for n,w in targets.items() if n.startswith(('hand','palm','finger'))),
+            'lower_arm': sum(w for n,w in targets.items() if n.startswith(('hand2','hand_rot','palm','finger','hand3'))),
+        }
+    for role in ('neck', 'head', 'torso', 'clavicle', 'arm', 'body', 'lower_arm'):
+        name = 'gem2_source_' + role + '_weight'
+        attr = mesh.data.attributes.get(name)
+        if attr is None:
+            attr = mesh.data.attributes.new(name=name, type='FLOAT', domain='POINT')
+        values = [sum(g.weight*roles.get(g.group, {}).get(role, 0.0) for g in v.groups)
+                  for v in mesh.data.vertices]
+        attr.data.foreach_set('value', values)
+
+
+def _capture_standard_mmd_shoulder_shape(src):
+    """Capture MMD/KK shoulder anatomy before GFA and weight conversion."""
+    if detect_source_mode(src=src) not in {'mmd', 'kk'}:
+        return
+    if 'Neck' not in src.pose.bones:
+        return
+    names = [prefix + '_' + side for side in ('L', 'R')
+             for prefix in ('ShoulderP', 'Shoulder', 'ShoulderC', 'Arm', 'Elbow')]
+    matrices = {name: [list(row) for row in
+                      (src.matrix_world @ src.pose.bones[name].matrix)]
+                for name in names if name in src.pose.bones}
+    src['mowas2_source_shoulder_shape'] = json.dumps({
+        'neck': list(_pose_head_world(src, 'Neck')),
+        'head': list(_pose_head_world(src, 'Head')) if 'Head' in src.pose.bones else list(_pose_head_world(src, 'Neck')),
+        'chest': list(_pose_head_world(src, 'UpperBody2')) if 'UpperBody2' in src.pose.bones else list(_pose_head_world(src, 'Neck')),
+        'matrices': matrices}, sort_keys=True)
+    scene = _scene_for_objects(src)
+    for mesh in (scene.objects if scene is not None else ()):
+        if mesh.type == 'MESH' and any(m.type == 'ARMATURE' and m.object is src for m in mesh.modifiers):
+            _capture_standard_mmd_source_regions(mesh, src)
+            attr = mesh.data.attributes.get('gem2_source_body_world')
+            if attr is None:
+                attr = mesh.data.attributes.new(name='gem2_source_body_world', type='FLOAT_VECTOR', domain='POINT')
+            evaluated = mesh.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            if len(evaluated.data.vertices) != len(mesh.data.vertices):
+                raise RuntimeError('源身体轮廓采样顶点数不一致，不能按索引恢复。')
+            for vertex, item in zip(evaluated.data.vertices, attr.data):
+                item.vector = evaluated.matrix_world @ vertex.co
+
+
+def _standard_mmd_torso_center(tgt, world=True):
+    """The spine defines the midline; asymmetric arm joints do not.
+
+    GOH hand1 is offset on both sides relative to the central spine. Averaging
+    those hand1 positions merely hides that offset instead of correcting it.
+    """
+    for name in ('ik_updown', 'ik_leftright', 'head', 'body'):
+        bone = tgt.data.bones.get(name)
+        if bone is not None:
+            return tgt.matrix_world @ bone.head_local if world else bone.head_local.copy()
+    raise RuntimeError('标准 PMX 参考骨架缺少躯干中线骨，无法确定肩宽对称平面。')
+
+
+def _restore_standard_mmd_shoulder_shape(src, tgt):
+    """Restore the source clavicle slope and volume; width is translation only.
+
+    Keep wrist/fingers and elbow on the existing animation solve. Do not scale
+    the shoulder, straighten its slope, or force its outer end to hand1 Z.
+    """
+    raw = src.get('mowas2_source_shoulder_shape')
+    if not raw:
+        return None
+    reference = json.loads(raw)
+    original_neck = Vector(reference['neck'])
+    neck = _pose_head_world(src, 'Neck')
+    follow = neck - original_neck
+    # Source contour and aligned shoulder width are different contracts.
+    # Restore X/Z slope/volume, but keep the clone's effective lateral span.
+    source_l = Matrix(reference['matrices']['Arm_L']).translation
+    source_r = Matrix(reference['matrices']['Arm_R']).translation
+    operation_scene = _scene_for_objects(src, tgt)
+    if _goh_shoulder_mode(operation_scene) == 'SKELETON':
+        if not tgt.get('gem2_narrow_shoulder'):
+            raise RuntimeError('标准 PMX 窄肩目标缺失，不能恢复为源肩宽后继续冻结。')
+        left = _rest_wpos(tgt, 'hand1l')
+        right = _rest_wpos(tgt, 'hand1r')
+        center = _standard_mmd_torso_center(tgt)
+        lateral = left - right
+    else:
+        center = (source_l + source_r) * 0.5 + follow
+        lateral = source_l - source_r
+    lateral.z = 0.0
+    span = lateral.length
+    if span < 1e-6:
+        raise RuntimeError('标准 PMX 肩部横向轴长度为零。')
+    lateral.normalize()
+    width = _standard_mmd_source_shoulder_width(operation_scene)
+    inv = src.matrix_world.inverted()
+    details = {}
+    for side in ('L', 'R'):
+        arm_name = 'Arm_' + side
+        elbow_name = 'Elbow_' + side
+        if arm_name not in reference['matrices'] or arm_name not in src.pose.bones:
+            continue
+        original_arm = Matrix(reference['matrices'][arm_name])
+        shifted_arm = original_arm.translation + follow
+        signed_half = span * 0.5 * width * (1.0 if side == 'L' else -1.0)
+        shift = follow + lateral * (
+            signed_half - (shifted_arm - center).dot(lateral))
+        arm_world = src.matrix_world @ src.pose.bones[arm_name].matrix
+        previous_head = arm_world.translation.copy()
+        saved = []
+        if elbow_name in src.pose.bones:
+            elbow = src.pose.bones[elbow_name]
+            chain = [elbow] + list(elbow.children_recursive)
+            chain.sort(key=lambda bone: len(bone.parent_recursive))
+            saved = [(bone.name, (src.matrix_world @ bone.matrix).copy())
+                     for bone in chain]
+        aligned_frames = {name: (src.matrix_world @ src.pose.bones[name].matrix).copy()
+                          for name in ('ShoulderP_' + side, 'Shoulder_' + side, 'ShoulderC_' + side)
+                          if name in src.pose.bones}
+        aligned_roots = {name: (src.matrix_world @ src.pose.bones[name].matrix).translation.copy()
+                         for name in ('ShoulderP_' + side, 'Shoulder_' + side)
+                         if name in src.pose.bones}
+        for prefix in ('ShoulderP', 'Shoulder', 'ShoulderC'):
+            name = prefix + '_' + side
+            if name not in reference['matrices'] or name not in src.pose.bones:
+                continue
+            world = aligned_frames[name].copy()
+            world.translation = Matrix(reference['matrices'][name]).translation + shift
+            if name in aligned_roots:
+                # The snapshot narrows inner/outer joints separately. Moving
+                # the entire source clavicle by the outer joint delta crosses
+                # the sternum on narrow characters. Preserve its solved XY.
+                world.translation.x = aligned_roots[name].x
+                world.translation.y = aligned_roots[name].y
+            src.pose.bones[name].matrix = inv @ world
+            bpy.context.view_layer.update()
+        # Only the upper-arm origin follows the source shoulder. Its world
+        # linear transform stays unchanged; restoring Elbow and EVERY child
+        # below it preserves forearm, wrist, fingers and weapon attachments.
+        # Do not re-aim, scale or translate that lower chain to fit this cap.
+        arm_world.translation = original_arm.translation + shift
+        src.pose.bones[arm_name].matrix = inv @ arm_world
+        bpy.context.view_layer.update()
+        for name, world in saved:
+            src.pose.bones[name].matrix = inv @ world
+            bpy.context.view_layer.update()
+        details[side] = {'height_delta': float(arm_world.translation.z - previous_head.z),
+                         'source_width_factor': width,
+                         'effective_span': span * width,
+                         'lateral_center': list(center),
+                         'lateral_offset': signed_half}
+    print('[shoulder-mmd] source slope/volume restored:', details)
+    return details
 
 
 def goh_tune_standard_mmd_upper_chest(src, tgt):
-    """Lift four-stage MMD shoulder roots while keeping animation pivots fixed.
+    """Retain source shoulder slope/width relative to the solved neck.
 
-    ShoulderP/Shoulder carry the inner shoulder, upper-chest skin, clothes and
-    accessories.  ShoulderC/Arm remain on GOH hand1, so the animation pivot and
-    arm chain do not rise.  Neck/Head are outside this local branch and therefore
-    keep the already-correct head/neck placement.
+    Torso/head tuning runs first. Restore each shoulder chain from its rigid
+    source baseline afterwards; do not lower it to the GOH hand1 joint.
     """
-    if not _has_standard_mmd_shoulder_chain(src):
-        return {'changed': 0, 'reason': 'not standard four-stage MMD'}
-    required_src = ('ShoulderP_L', 'ShoulderP_R', 'ShoulderC_L',
-                    'ShoulderC_R', 'Arm_L', 'Arm_R')
+    if detect_source_mode(src=src, tgt=tgt) != 'mmd':
+        return {'changed': 0, 'reason': 'not standard MMD'}
+    required_src = ('Arm_L', 'Arm_R', 'Neck')
     required_tgt = ('clavicle_left', 'clavicle_right', 'hand1l', 'hand1r')
     if (not all(name in src.pose.bones for name in required_src)
             or not all(name in tgt.pose.bones for name in required_tgt)):
         return {'changed': 0, 'reason': 'missing source/target shoulder bones'}
 
     def world_matrix(armature, name):
+        if armature is tgt:
+            return armature.matrix_world @ armature.data.bones[name].matrix_local
         return armature.matrix_world @ armature.pose.bones[name].matrix
 
-    source_root_z = sum(world_matrix(src, name).translation.z
-                        for name in ('ShoulderP_L', 'ShoulderP_R')) / 2.0
-    source_joint_z = sum(world_matrix(src, name).translation.z
-                         for name in ('ShoulderC_L', 'ShoulderC_R')) / 2.0
-    target_root_z = sum(world_matrix(tgt, name).translation.z
-                        for name in ('clavicle_left', 'clavicle_right')) / 2.0
-    target_joint_z = sum(world_matrix(tgt, name).translation.z
-                         for name in ('hand1l', 'hand1r')) / 2.0
-    source_offset = source_root_z - source_joint_z
-    target_offset = target_root_z - target_joint_z
-    lift = max(0.0, min(0.75, (target_offset - source_offset) * 0.5))
+    def preserve(names):
+        return [(name, world_matrix(src, name).copy())
+                for name in names if name in src.pose.bones]
 
-    driven_meshes = []
-    for obj in bpy.context.scene.objects:
-        if obj.type != 'MESH':
-            continue
-        if any(mod.type == 'ARMATURE' and mod.object is src
-               for mod in obj.modifiers):
-            driven_meshes.append(obj)
+    def restore(stored):
+        for bone_name, matrix in stored:
+            src.pose.bones[bone_name].matrix = (
+                src.matrix_world.inverted() @ matrix)
+            bpy.context.view_layer.update()
 
-    if lift <= 1e-5:
-        for obj in driven_meshes:
-            obj['mowas2_standard_mmd_shoulder_tune_version'] = \
-                STANDARD_MMD_SHOULDER_TUNE_VERSION
-            obj['mowas2_standard_mmd_shoulder_lift'] = 0.0
-            obj['mowas2_standard_mmd_shoulder_width_factor'] = \
-                STANDARD_MMD_SHOULDER_WIDTH_FACTOR
-        return {'changed': 0, 'reason': 'shoulder root is already high enough',
-                'meshes': len(driven_meshes)}
+    def lift_bone(name, amount):
+        if abs(amount) <= 1e-5 or name not in src.pose.bones:
+            return
+        bone = src.pose.bones[name]
+        bone.matrix = src.matrix_world.inverted() @ (
+            Matrix.Translation(Vector((0.0, 0.0, amount)))
+            @ world_matrix(src, name))
+        bpy.context.view_layer.update()
 
-    for side in ('L', 'R'):
-        shoulder_c = 'ShoulderC_' + side
-        arm = 'Arm_' + side
-        preserved_c = world_matrix(src, shoulder_c).copy()
-        preserved_arm = world_matrix(src, arm).copy()
-        root = src.pose.bones['ShoulderP_' + side]
-        root_world = world_matrix(src, root.name)
-        root.matrix = src.matrix_world.inverted() @ (
-            Matrix.Translation(Vector((0.0, 0.0, lift))) @ root_world)
+    clavicle_z = sum(world_matrix(tgt, name).translation.z
+                     for name in ('clavicle_left', 'clavicle_right')) / 2.0
+    chest_name = next((name for name in ('UpperBody2', 'UpperBody')
+                       if name in src.pose.bones), None)
+    chest_z = (world_matrix(src, chest_name).translation.z
+               if chest_name else clavicle_z)
+    operation_scene = _scene_for_objects(src, tgt)
+    settings = _standard_mmd_torso_settings(operation_scene)
+    chest_lift = 0.0
+    if (settings['lift'] and 'UpperBody' in src.pose.bones
+            and all(name in tgt.data.bones for name in ('ik_leftright', 'head'))):
+        source_height = (world_matrix(src, 'Neck').translation.z
+                         - world_matrix(src, 'UpperBody').translation.z)
+        target_height = (world_matrix(tgt, 'head').translation.z
+                         - world_matrix(tgt, 'ik_leftright').translation.z)
+        shortage = max(0.0, target_height - source_height)
+        chest_lift = min(STANDARD_MMD_TORSO_CHEST_LIFT_MAX,
+                         shortage * STANDARD_MMD_TORSO_CHEST_LIFT_SCALE)
+        chest_lift *= settings['lift_strength']
+    neck_follow = 1.0
+    arm_pinned = ['Arm_L', 'Arm_R', 'Elbow_L', 'Elbow_R',
+                  'Wrist_L', 'Wrist_R']
+    neck_pinned = ['Neck', 'Head']
+    scene = _scene_for_objects(src, tgt)
+    driven_meshes = [obj for obj in (scene.objects if scene is not None else ())
+                     if obj.type == 'MESH' and any(
+                         mod.type == 'ARMATURE' and mod.object is src
+                         for mod in obj.modifiers)]
+
+    stored_arms = preserve(arm_pinned)
+    stored_neck = preserve(neck_pinned)
+    if chest_lift > 1e-5:
+        previous = 0.0
+        for name, fraction in (('UpperBody', STANDARD_MMD_TORSO_WAIST_SHARE),
+                               ('UpperBody2', 1.0)):
+            if name not in src.pose.bones:
+                continue
+            lift_bone(name, (fraction - previous) * chest_lift)
+            previous = fraction
+        restore(stored_arms)
+    # Follow the torso lift once. An unconditional neck spacer plus the
+    # cosmetic profile lift previously lengthened an already normal neck.
+    neck_dz = chest_lift
+    for bone_name, matrix in stored_neck:
+        src.pose.bones[bone_name].matrix = src.matrix_world.inverted() @ (
+            Matrix.Translation(Vector((0.0, 0.0, neck_dz))) @ matrix)
         bpy.context.view_layer.update()
-        src.pose.bones[shoulder_c].matrix = (
-            src.matrix_world.inverted() @ preserved_c)
-        bpy.context.view_layer.update()
-        src.pose.bones[arm].matrix = src.matrix_world.inverted() @ preserved_arm
-        bpy.context.view_layer.update()
+
+    shape = _restore_standard_mmd_shoulder_shape(src, tgt)
+    if shape is None:
+        raise RuntimeError('标准 PMX 缺少源肩形基准，请从原 PMX 重新运行步骤3。')
+    lift = sum(row['height_delta'] for row in shape.values()) / max(1, len(shape))
 
     marked = 0
-    for obj in bpy.context.scene.objects:
-        if obj.type != 'MESH':
-            continue
-        driven = any(mod.type == 'ARMATURE' and mod.object is src
-                     for mod in obj.modifiers)
-        if not driven:
-            continue
+    for obj in driven_meshes:
         obj['mowas2_standard_mmd_shoulder_tune_version'] = \
             STANDARD_MMD_SHOULDER_TUNE_VERSION
         obj['mowas2_standard_mmd_shoulder_lift'] = float(lift)
+        obj['mowas2_standard_mmd_chest_lift'] = float(chest_lift)
+        obj['mowas2_standard_mmd_neck_follow'] = float(neck_follow)
+        obj['mowas2_standard_mmd_torso_baked'] = True
+        obj['mowas2_standard_torso_pose_settings'] = _standard_mmd_torso_pose_signature(
+            operation_scene)
+        obj['mowas2_standard_source_shoulder_width'] = _standard_mmd_source_shoulder_width(
+            operation_scene)
+        obj['mowas2_animation_shoulder_width'] = _goh_animation_shoulder_width(
+            operation_scene)
         obj['mowas2_standard_mmd_shoulder_width_factor'] = \
             STANDARD_MMD_SHOULDER_WIDTH_FACTOR
+        obj['mowas2_standard_mmd_scale_policy'] = \
+            STANDARD_MMD_SHOULDER_SCALE_POLICY
+        obj['mowas2_wrist_scale_version'] = STANDARD_MMD_WRIST_SCALE_VERSION
+        obj['mowas2_twist_neutralized_version'] = TWIST_NEUTRALIZE_VERSION
         marked += 1
-    print('[shoulder-mmd] shoulder roots +%.4f; ShoulderC/Arm fixed; '
-          'meshes=%d' % (lift, marked))
-    return {'changed': 1, 'lift': lift, 'meshes': marked}
+    print('[shoulder-mmd] clavicle-line +%.4f, waist-chest +%.4f, '
+          'neck/head +%.4f; Arm fixed; meshes=%d'
+          % (lift, chest_lift,
+             neck_dz, marked))
+    return {'changed': 1, 'lift': lift, 'chest_lift': chest_lift,
+            'neck_follow': neck_follow, 'meshes': marked}
 
 
 def goh_tune_kk_upper_chest(src, tgt):
@@ -583,8 +1446,12 @@ def goh_tune_kk_upper_chest(src, tgt):
                for name in ('clavicle_left', 'clavicle_right',
                             'hand1l', 'hand1r')):
         return {'changed': 0, 'reason': 'missing target clavicle/hand1'}
+    operation_scene = _scene_for_objects(src, tgt)
+    kk_signature = _shoulder_pass_signature('kk_line', operation_scene)
 
     def world_matrix(armature, name):
+        if armature is tgt:
+            return armature.matrix_world @ armature.data.bones[name].matrix_local
         return armature.matrix_world @ armature.pose.bones[name].matrix
 
     root_names = []
@@ -605,25 +1472,50 @@ def goh_tune_kk_upper_chest(src, tgt):
     arm_z = sum(world_matrix(src, name).translation.z
                 for name in ('Arm_L', 'Arm_R')) / 2.0
     # Full clavicle height with Arm pinned at hand1 reads as a permanent
-    # shrug.  Sit the shoulder pad a little above the arm pivot instead.
-    target_root_z = arm_z + (clavicle_z - arm_z) * 0.32
-    lift = max(0.0, min(1.0, target_root_z - source_root_z))
+    # shrug, so the shoulder pad used to sit only a little above the arm
+    # pivot -- but too low leaves a visible height step against the clavicle
+    # line, which reads in game as "sides high, middle slightly low".
+    _pad_fraction = _goh_kk_shoulder_pad_fraction(operation_scene)
+    _min_above_arm = _goh_kk_shoulder_min_above_arm(operation_scene)
+    target_root_z = arm_z + (clavicle_z - arm_z) * _pad_fraction
+    # Floor: never sit the shoulder line below the upper-arm bone.  When the
+    # clavicle line is lower than hand1 the pure fraction would drag the
+    # shoulder pad under the arm pivot, and the two shoulders then read
+    # higher than the chest between them.
+    target_root_z = max(target_root_z, arm_z + _min_above_arm)
+    # MUST be able to go NEGATIVE: the pad fraction has to be able to LOWER the
+    # shoulder root, not only raise it.  The old max(0.0, ...) made "lower the
+    # shoulder tip" mathematically impossible -- the knob moved, the shoulder
+    # did not (the reported "选项不起效").  It is bounded below by the
+    # arm-pivot floor applied to target_root_z just above.
+    lift = max(-1.0, min(1.0, target_root_z - source_root_z))
     chest_name = next((name for name in ('cf_j_spine03', 'UpperBody2')
                        if name in src.pose.bones), None)
     chest_z = (world_matrix(src, chest_name).translation.z
                if chest_name else source_root_z)
     # Fill the M-dip: raise the sternum part-way toward the clavicle line.
-    chest_lift = max(0.0, min(0.70, (clavicle_z - chest_z) * 0.40))
+    # The waist->chest chain (0.30/0.65/1.00) and the neck follow (0.80)
+    # spread this delta, so the head/neck/shoulder/torso composition keeps
+    # its proportions -- only the absolute shoulder-line height moves.
+    chest_lift = max(0.0, min(0.70, (clavicle_z - chest_z)
+                              * _goh_kk_chest_lift_scale(operation_scene)))
 
-    driven_meshes = [obj for obj in bpy.context.scene.objects
+    scene = operation_scene
+    driven_meshes = [obj for obj in (scene.objects if scene is not None else ())
                      if obj.type == 'MESH' and any(
                          mod.type == 'ARMATURE' and mod.object is src
                          for mod in obj.modifiers)]
-    if lift <= 1e-5 and chest_lift <= 1e-5:
+    if abs(lift) <= 1e-5 and chest_lift <= 1e-5:
         for obj in driven_meshes:
             obj['mowas2_kk_shoulder_tune_version'] = KK_SHOULDER_TUNE_VERSION
+            obj['mowas2_kk_shoulder_tune_signature'] = kk_signature
             obj['mowas2_kk_shoulder_lift'] = 0.0
             obj['mowas2_kk_chest_lift'] = 0.0
+        print('[shoulder-kk] no-op | arm_z=%.4f clavicle_z=%.4f '
+              'src_root_z=%.4f target_root_z=%.4f pad=%.3f chest_z=%.4f '
+              'lift=%.4f chest_lift=%.4f'
+              % (arm_z, clavicle_z, source_root_z, target_root_z,
+                 _pad_fraction, chest_z, lift, chest_lift))
         return {'changed': 0, 'reason': 'KK shoulder/chest already at GOH height',
                 'meshes': len(driven_meshes)}
 
@@ -679,7 +1571,7 @@ def goh_tune_kk_upper_chest(src, tgt):
             bpy.context.view_layer.update()
         source_root_z = sum(world_matrix(src, name).translation.z
                             for name in root_names) / float(len(root_names))
-        lift = max(-0.50, min(1.0, target_root_z - source_root_z))
+        lift = max(-1.0, min(1.0, target_root_z - source_root_z))
     stored_arms = preserve(arm_pinned)
     for root_name in root_names:
         lift_bone(root_name, lift)
@@ -688,6 +1580,7 @@ def goh_tune_kk_upper_chest(src, tgt):
     marked = 0
     for obj in driven_meshes:
         obj['mowas2_kk_shoulder_tune_version'] = KK_SHOULDER_TUNE_VERSION
+        obj['mowas2_kk_shoulder_tune_signature'] = kk_signature
         obj['mowas2_kk_shoulder_lift'] = float(lift)
         obj['mowas2_kk_chest_lift'] = float(chest_lift)
         obj['mowas2_kk_neck_follow'] = float(neck_follow)
@@ -695,6 +1588,10 @@ def goh_tune_kk_upper_chest(src, tgt):
     print('[shoulder-kk] clavicle-line +%.4f, waist-chest +%.4f, '
           'neck/head +%.4f; Arm fixed; meshes=%d'
           % (lift, chest_lift, chest_lift * neck_follow, marked))
+    print('[shoulder-kk] inputs | arm_z=%.4f clavicle_z=%.4f src_root_z=%.4f '
+          'target_root_z=%.4f pad=%.3f min_above=%.3f chest_z=%.4f'
+          % (arm_z, clavicle_z, source_root_z, target_root_z,
+             _pad_fraction, _min_above_arm, chest_z))
     return {'changed': 1, 'lift': lift, 'chest_lift': chest_lift,
             'neck_follow': neck_follow, 'meshes': marked}
 
@@ -895,7 +1792,8 @@ def goh_soften_kk_collar_weights(mesh, src, tgt=None, force=False):
 
 def _classify_mode(diffuse, has_alpha, exclude=EXCLUDE_TRANSPARENT,
                    mode='kk', alpha_profile=None, alpha_test=None,
-                   material_names=None):
+                   material_names=None, preserve_hair_opacity=True,
+                   scene=None):
     """统一判定一个 diffuse 贴图的最终 mtl blend 模式。
 
     默认采用 GOH 原生的 alpha-test 写法处理 cutout：
@@ -908,13 +1806,18 @@ def _classify_mode(diffuse, has_alpha, exclude=EXCLUDE_TRANSPARENT,
     覆盖。默认不可见的 MMD 材质会在 export_all 中按常量 alpha 单独剔除。
     """
     if alpha_test is None:
-        alpha_test = _goh_alpha_test_mode()
+        alpha_test = _goh_alpha_test_mode(scene)
     alpha_test = bool(alpha_test)
     base = os.path.splitext(os.path.basename(diffuse or ''))[0]
     if isinstance(material_names, str):
         material_names = (material_names,)
     else:
         material_names = tuple(material_names or ())
+    # A soft shadow shell needs gradient alpha in the IMAGE as well as blend
+    # in its MTL. BC1a irreversibly turns it into the same black hard crescent.
+    if has_alpha and (_is_eye_shadow_layer(base)
+                      or any(_is_eye_shadow_layer(name) for name in material_names)):
+        return 'blend'
     has_pupil_semantic = (_is_pupil_layer(base)
                           or any(_is_pupil_layer(name)
                                  for name in material_names))
@@ -924,26 +1827,34 @@ def _classify_mode(diffuse, has_alpha, exclude=EXCLUDE_TRANSPARENT,
     # Preserve pupil overlay alpha even when a shared-atlas filename otherwise
     # looks opaque. The black RGB outside the visible highlights is not a valid
     # replacement for transparency.
-    if has_alpha and has_pupil_semantic:
+    if has_alpha and (has_pupil_semantic or _is_highlight_overlay(base)
+                      or any(_is_highlight_overlay(name) for name in material_names)):
         return 'blend'
     if base in exclude:
         return 'none'
     if has_sclera_semantic and not has_pupil_semantic:
-        return 'none'
+        # Fill the eye socket and write depth (otherwise you see skull/hair).
+        return 'test'
     # 2026-08-18: 硬实体 (鞋/靴/护甲) 前置 —— MMD 表的 gloss/highlight/lens 等
     # 词会命中鞋子贴图名 (如 shoes_gloss), 导致鞋子误判 blend 半透明。
     # 实体在任何模式都强制 none, 必须先于 MMD 表。
     if _kw_hit(base, FORCE_OPAQUE_HARD_KW):
         return 'none'
-    # 头发/刘海/发尾必须完全不透明：MMD 头发贴图常带渐变 alpha
-    # （alpha<127 的半透明像素），blend test 的 alpharef 会把这些
-    # 像素整块丢弃 → 头发挖洞、后脑/脸透出来（Shinku 实测）。
-    # 统一走 blend none + 黑底填充（png_to_tga fill_black 把透明
-    # 区 RGB 涂成邻近不透明颜色），头发成为实心不透明材质。
-    # 此判定先于 MMD 表。
-    if _kw_hit(base, ('hair', 'toufa', '髪', '头发', '发', '髮',
-                      'bang', 'forelock', 'maegami', 'kami', 'liuhai')):
-        return 'none'
+    # Keep the dedicated PMX pipeline's proven gradient-hair policy. Generic
+    # exports opt out only for hair with substantive zero-alpha cutout texels.
+    hair_keywords = ('hair', 'toufa', '髪', '头发', '发', '髮',
+                     'bang', 'forelock', 'maegami', 'kami', 'liuhai')
+    hair_named = (_kw_hit(base, hair_keywords)
+                  or (not preserve_hair_opacity
+                      and any(_kw_hit(name, hair_keywords) for name in material_names)))
+    if hair_named:
+        profile = alpha_profile or {}
+        if (preserve_hair_opacity or not has_alpha
+                or float(profile.get('transparent_ratio', 0.0)) <= 0.01):
+            return 'none'
+        # Generic hair with real holes stays a cutout even when its edges carry
+        # antialiased alpha. Gradient-only hair took the opaque branch above.
+        return 'test'
     # Brows, lashes, eyelines, and pupils are soft facial overlays. Their
     # antialiased source alpha must remain blend/DXT5 even when the global GOH
     # alpha-test preference is enabled: BC1a turns the edge into a 1-bit cutout
@@ -957,16 +1868,11 @@ def _classify_mode(diffuse, has_alpha, exclude=EXCLUDE_TRANSPARENT,
             return 'test'
         if _kw_hit(base, MMD_BLEND_KW):
             return 'test' if alpha_test else 'blend'
-    # GFA/GOH 老流程：头发的透明区域是镂空，不应把透明 RGB
-    # 当实体绘制；KK 头发也沿用 test。已知硬实体（鞋/盔甲等）
-    # 仍由 FORCE_OPAQUE_HARD_KW 在前面锁定 none。
-    if has_alpha and _kw_hit(base, ('hair', 'toufa', '髪', '头发')):
-        return 'none'
     # bodytights/tights 的透明底在 none 下会变成黑层；在 GOH
     # alpha-test 模式中改为阈值镂空，保留实体区域且丢弃黑色透明底。
     if alpha_test and _kw_hit(base, ('tight', 'bodytights')):
         return 'test'
-    if _is_force_opaque_alpha(base):
+    if _is_force_opaque_alpha(base, preserve_hair_opacity):
         return 'none'
     if _is_force_alpha_test(base):
         return 'test'
@@ -982,6 +1888,14 @@ def _classify_mode(diffuse, has_alpha, exclude=EXCLUDE_TRANSPARENT,
         substantive = (transparent_ratio > 0.01 or partial_ratio > 0.02)
         if not substantive:
             return 'none'
+        # Atlas padding-only transparency (skirt hem after v-flip) is not a
+        # cutout. Keep the cloth opaque and inpaint RGB so edge UVs stay solid.
+        if (bool(profile.get('transparent_is_border'))
+                and partial_ratio < 0.005
+                and not (_is_force_alpha_test(base)
+                         or any(_is_force_alpha_test(name)
+                                for name in material_names))):
+            return 'none'
         if alpha_test:
             return 'test'
         if partial_ratio > 0.002 or (min_alpha > 0.0 and max_alpha < 1.0):
@@ -990,13 +1904,13 @@ def _classify_mode(diffuse, has_alpha, exclude=EXCLUDE_TRANSPARENT,
     return 'none'
 
 
-def _needs_soften(base):
+def _needs_soften(base, scene=None):
     """贴图是否需要 alpha 软化。
 
     Alpha Test 模式严格沿用 GOH 原生贴图，不改 alpha；只有面板切回
     blend 且材质确实是紧身衣物时才保留旧的可选软化路径。
     """
-    return (not _goh_alpha_test_mode()
+    return (not _goh_alpha_test_mode(scene)
             and _is_force_alpha_blend(base)
             and any(kw.casefold() in base.casefold() for kw in SKIN_TIGHT_KW))
 
@@ -1108,7 +2022,8 @@ def _compress_tga_to_dds(input_path, output_path, blend, nvtt_path=None):
 def _convert_textures(out_sub, texture_format='TGA',
                       exclude=EXCLUDE_TRANSPARENT, mode='kk', nvtt_path=None,
                       toon_shader=False, material_names_by_diffuse=None,
-                      alpha_by_diffuse=None):
+                      alpha_by_diffuse=None, normal_encodings_by_stem=None,
+                      scene=None, hs2_cutout_stems=None, source_opacity_by_stem=None):
     """按用户选择输出 TGA 或 DDS，并让 MTL/PLY 共用同一透明分类。"""
     texture_format = str(texture_format or 'TGA').upper()
     if texture_format not in {'TGA', 'DDS'}:
@@ -1134,12 +2049,24 @@ def _convert_textures(out_sub, texture_format='TGA',
     converted = 0
     retained = 0
     plan = {}
+    hs2_cutout_stems = ({str(stem).casefold() for stem in (hs2_cutout_stems or ())}
+                        if mode == 'hs2' else set())
+    source_opacity_by_stem = ({str(stem).casefold():value for stem,value in
+                               (source_opacity_by_stem or {}).items()} if mode=='hs2' else {})
     target_ext = '.' + texture_format.lower()
     for i, (filename, base, ext_lower) in enumerate(sources, 1):
         source_path = os.path.join(out_sub, filename)
         target_path = os.path.join(out_sub, base + target_ext)
         temp_tga = os.path.join(out_sub, base + '.__gem2_texture_input.tga')
-        soften = _needs_soften(base)
+        normal_encoding = None
+        if normal_encodings_by_stem:
+            normal_encoding = normal_encodings_by_stem.get(base)
+            if normal_encoding is None:
+                normal_encoding = normal_encodings_by_stem.get(base.casefold())
+        pack_normal_ag = str(normal_encoding or '').casefold() == 'rgb-opengl'
+        shader_coverage = base.casefold() in hs2_cutout_stems and not pack_normal_ag
+        source_opacity = source_opacity_by_stem.get(base.casefold()) if not pack_normal_ag else None
+        soften = _needs_soften(base, scene)
         semantic_names = ()
         if material_names_by_diffuse:
             semantic_names = material_names_by_diffuse.get(base)
@@ -1152,31 +2079,79 @@ def _convert_textures(out_sub, texture_format='TGA',
         hair_mat = _kw_hit(base, ('hair', 'toufa', '髪', '头发',
                                   '发', '髮', 'bang', 'forelock',
                                   'maegami', 'kami', 'liuhai'))
+        highlight_overlay = (_is_highlight_overlay(base)
+                             or any(_is_highlight_overlay(name) for name in semantic_names))
         test_named = _kw_hit(base, ('tight', 'bodytights'))
         # Toon Shader's hair contract requires alpha-test. Shared pupil atlases
         # must retain their alpha/RGB even when the filename looks like hair,
         # clothing, or another normally opaque category.
-        fill = (not pupil_consumer and (
+        fill = (not pupil_consumer and not highlight_overlay and (
                 (hair_mat and not toon_shader)
                 or (_is_force_opaque_alpha(base)
                     and not ((toon_shader and hair_mat)
-                             or (_goh_alpha_test_mode() and test_named)))
+                             or (_goh_alpha_test_mode(scene) and test_named)))
                 or _is_force_opaque_hard(base)))
+        # KK eyeline/brow/lash: keep {blend blend} + alpha, but inpaint RGB of
+        # a<0.5 texels (black or polluted fringe) from the solid stroke colour.
+        # Do not do this to panst/pupil — those low-alpha texels are real colour.
+        fill_fringe = (not fill and not pupil_consumer and (
+            _kw_hit(base, ('eyeline', 'eyelash', 'lash', 'mayuge', 'brow'))
+            or any(_kw_hit(name, ('eyeline', 'eyelash', 'lash', 'mayuge', 'brow'))
+                   for name in semantic_names)))
+        if pack_normal_ag:
+            soften = False
+            fill = False
+            fill_fringe = False
+        elif shader_coverage or source_opacity:
+            # Proven HS2 shader masks already encode the real clothing state.
+            # Do not erase alpha by skin-name rules or expand its boundary.
+            soften = fill = fill_fringe = False
         try:
             retained_source = ext_lower == target_ext
             profile_path = temp_tga if retained_source or texture_format == 'DDS' else target_path
             profile = png_to_tga(
                 source_path, profile_path, soften=soften,
-                fill_black=fill, return_profile=True)
+                fill_black=fill, fill_fringe=fill_fringe, return_profile=True,
+                flip_green=pack_normal_ag,
+                pack_normal_ag=pack_normal_ag)
             has_alpha = bool(profile.get('has_alpha'))
             if alpha_by_diffuse is not None:
                 alpha_by_diffuse[base] = has_alpha
                 alpha_by_diffuse[base.casefold()] = has_alpha
             blend = _classify_mode(
                 base, has_alpha, exclude=exclude, mode=mode,
-                alpha_profile=profile, material_names=semantic_names)
-            if toon_shader and hair_mat and not pupil_consumer:
+                alpha_profile=profile, material_names=semantic_names,
+                scene=scene)
+            if toon_shader and hair_mat and not pupil_consumer and not highlight_overlay:
                 blend = 'test'
+            if pack_normal_ag:
+                # The A channel carries tangent-space X and must survive DDS.
+                blend = 'blend'
+            elif shader_coverage:
+                blend = 'test'
+            elif source_opacity:
+                from .source_opacity import alpha_mode
+                blend = alpha_mode(profile,source_opacity) or blend
+            # Border-only atlas padding must be inpainted (blend none ignores
+            # alpha, otherwise hem UVs still sample black RGB). Real cutouts
+            # get a 2px opaque dilate so 1-v edge UVs survive alphatest.
+            refill = (not pack_normal_ag and not source_opacity
+                      and not shader_coverage and blend == 'none' and has_alpha
+                      and bool(profile.get('transparent_is_border'))
+                      and not fill)
+            dilate = 2 if (blend == 'test' and not pack_normal_ag
+                           and not shader_coverage and not source_opacity) else 0
+            if refill or dilate:
+                profile = png_to_tga(
+                    source_path, profile_path, soften=soften,
+                    fill_black=fill or refill, fill_fringe=fill_fringe,
+                    dilate_alpha=dilate, return_profile=True,
+                    flip_green=pack_normal_ag,
+                    pack_normal_ag=pack_normal_ag)
+                has_alpha = bool(profile.get('has_alpha'))
+                if alpha_by_diffuse is not None:
+                    alpha_by_diffuse[base] = has_alpha
+                    alpha_by_diffuse[base.casefold()] = has_alpha
             plan[base] = blend
             if retained_source:
                 # Re-encode retained TGA sources as the canonical BGRA32
@@ -1195,10 +2170,11 @@ def _convert_textures(out_sub, texture_format='TGA',
                 os.remove(source_path)
                 converted += 1
             print('[tex] %d/%d %s -> %s (alpha=%s, transparent=%.3f, '
-                  'partial=%.3f, blend=%s, soften=%s, fill=%s)'
+                  'partial=%.3f, blend=%s, soften=%s, fill=%s, fringe=%s)'
                   % (i, len(sources), base, output_label, has_alpha,
                      profile.get('transparent_ratio', 0.0),
-                     profile.get('partial_ratio', 0.0), blend, soften, fill))
+                     profile.get('partial_ratio', 0.0), blend, soften, fill,
+                     fill_fringe))
         except Exception as exc:
             raise RuntimeError(_(
                 "mowas2.err.texture_process_failed", format=texture_format,
@@ -1224,7 +2200,7 @@ def _convert_textures(out_sub, texture_format='TGA',
                                '发', '髮', 'bang', 'forelock',
                                'maegami', 'kami', 'liuhai')):
             blend = 'none'
-        elif (_goh_alpha_test_mode()
+        elif (_goh_alpha_test_mode(scene)
               and _kw_hit(diffuse, ('tight', 'bodytights'))):
             blend = 'test'
         elif _is_force_opaque_alpha(diffuse):
@@ -1235,13 +2211,26 @@ def _convert_textures(out_sub, texture_format='TGA',
             blend = 'test'
         else:
             blend = 'none'
-        if blend == 'test':
-            new = ('{material simple\n\t{diffuse "%s"}'
-                   '\n\t{alpharef 127}\n\t{blend test}\n\t{alphatocoverage}\n}\n'
-                   % diffuse)
-        else:
-            new = ('{material simple\n\t{diffuse "%s"}\n\t{blend %s}\n}\n'
-                   % (diffuse, blend))
+        mtl_names = ()
+        if material_names_by_diffuse:
+            mtl_names = material_names_by_diffuse.get(diffuse) or material_names_by_diffuse.get(
+                diffuse.casefold(), ())
+        if (_goh_face_decal_cutout(scene)
+                and blend == 'blend'
+                and (_is_force_alpha_blend(diffuse)
+                     or any(_is_force_alpha_blend(name) for name in mtl_names)
+                     or _is_force_alpha_blend(os.path.splitext(filename)[0]))):
+            # Keep DXT5 (plan stays blend) but do not queue as translucency.
+            blend = 'test'
+        bump_tok = re.search(r'\{bump\s+"([^"]+)"\}', content, re.IGNORECASE)
+        spec_tok = re.search(r'\{specular\s+"([^"]+)"\}', content,
+                             re.IGNORECASE)
+        is_bump = bool(re.search(r'\{material\s+bump\b', content,
+                                 re.IGNORECASE))
+        new = _format_pipeline_mtl(
+            diffuse, blend,
+            bump=(bump_tok.group(1) if is_bump and bump_tok else None),
+            specular=(spec_tok.group(1) if is_bump and spec_tok else None))
         with open(path, 'w', encoding='utf-8') as fh:
             fh.write(new)
         n_mtl += 1
@@ -1254,36 +2243,46 @@ def _convert_textures(out_sub, texture_format='TGA',
 def convert_textures_to_tga(out_sub, exclude=EXCLUDE_TRANSPARENT, mode='kk',
                             toon_shader=False,
                             material_names_by_diffuse=None,
-                            alpha_by_diffuse=None):
+                            alpha_by_diffuse=None,
+                            normal_encodings_by_stem=None, scene=None,
+                            hs2_cutout_stems=None, source_opacity_by_stem=None):
     """内置无依赖 TGA 工作流（默认，兼容既有导出）。"""
     return _convert_textures(
         out_sub, texture_format='TGA', exclude=exclude, mode=mode,
         toon_shader=toon_shader,
         material_names_by_diffuse=material_names_by_diffuse,
-        alpha_by_diffuse=alpha_by_diffuse)
+        alpha_by_diffuse=alpha_by_diffuse,
+        normal_encodings_by_stem=normal_encodings_by_stem,
+        scene=scene, hs2_cutout_stems=hs2_cutout_stems,
+        source_opacity_by_stem=source_opacity_by_stem)
 
 
 def convert_textures_to_dds(out_sub, exclude=EXCLUDE_TRANSPARENT, mode='kk',
                             nvtt_path=None, toon_shader=False,
                             material_names_by_diffuse=None,
-                            alpha_by_diffuse=None):
+                            alpha_by_diffuse=None,
+                            normal_encodings_by_stem=None, scene=None,
+                            hs2_cutout_stems=None, source_opacity_by_stem=None):
     """可选 DDS 工作流；使用用户安装的外部 NVTT，不随插件分发。"""
     return _convert_textures(
         out_sub, texture_format='DDS', exclude=exclude, mode=mode,
         nvtt_path=nvtt_path, toon_shader=toon_shader,
         material_names_by_diffuse=material_names_by_diffuse,
-        alpha_by_diffuse=alpha_by_diffuse)
+        alpha_by_diffuse=alpha_by_diffuse,
+        normal_encodings_by_stem=normal_encodings_by_stem,
+        scene=scene, hs2_cutout_stems=hs2_cutout_stems,
+        source_opacity_by_stem=source_opacity_by_stem)
 
 
 # Material contract adapted from GFA_Model_Weight_Transfer/MaterialTools/
 # ToonShaderConvert.py; Workshop shader assets remain external and are not copied.
+# Tag tables live in material_semantic.py (体/torso/肌, not just BODY/SKIN).
+from .material_semantic import apply_cjk_aliases, toon_material_type  # noqa: E402
 _TOON_DIFFUSE_TAGS = (
-    ('hair', ('HAIR', 'TOUFA', '髪', '头发', '髮', 'BANG', 'FORELOCK',
-              'MAEGAMI', 'KAMI', 'LIUHAI')),
-    ('face', ('FACE', 'EYE', 'HEAD')),
-    ('body', ('BODY', 'SKIN')),
-    ('cloth', ('SUIT', 'CLOTH', 'UNIFORM', 'PANTY', 'DRESS', 'OUTFIT',
-               'GLASSES', 'GRENADE', 'WEAPON', 'SWORD')),
+    ('hair', ()),
+    ('face', ()),
+    ('body', ()),
+    ('cloth', ()),
 )
 _TOON_NORMAL_REF = '$/dummyTex/normal'
 _TOON_SPECULAR_REF = '$/dummyTex/black'
@@ -1305,13 +2304,15 @@ _TOON_SHADER_REQUIRED_FILES = (
 )
 
 
-def _toon_diffuse_type(diffuse):
-    """复现 GFA ToonShaderConvert 的 diffuse 名称分类顺序。"""
-    upper = (diffuse or '').upper()
-    for material_type, tags in _TOON_DIFFUSE_TAGS:
-        if any(tag in upper for tag in tags):
-            return material_type
-    return None
+def _toon_diffuse_type(diffuse, semantic_name=None, material_name=None):
+    """Classify a material for Toon bump conversion.
+
+    GFA ToonShaderConvert originally looked at the diffuse filename only
+    (BODY/SKIN). Standard PMX body slots are named 体 / torso / 肌 and their
+    textures are often numbered, so the original filter missed most of them.
+    Semantic + material + diffuse are all consulted; CJK is matched directly.
+    """
+    return toon_material_type(diffuse, semantic_name, material_name)
 
 
 def _find_toon_shader_root():
@@ -1353,12 +2354,14 @@ def _find_toon_shader_root():
     return None
 
 
-def apply_toon_shader_conversion(out_sub, material_semantics=None):
+def apply_toon_shader_conversion(out_sub, material_semantics=None, allowed_bump_materials=None,
+                                 preserved_alpha_materials=None):
     """按 GFA ToonShaderConvert 规则将已生成的 MTL 接入 Workshop Toon Shader。
 
     该转换只写 MTL 引用，不复制 ONCL-C 许可覆盖的 shader/贴图资产。当前
     blend/alpharef/alphatocoverage 会被保留；只有 hair 分类按原规则强制 test，
-    并补齐 GOH 所需的 alpharef 127 与 alphatocoverage。眼睛保护必须同时使用
+    并补齐 GOH 所需的 alpharef 127 与 alphatocoverage。已验证的 HS2 源透明度
+    计划不被名称规则改写；皮肤/头发附件里的明确 cutout 仍优先。眼睛保护必须同时使用
     清洗后的文件名和原始语义名，否则中文/日文材质名会被清洗成下划线，并因
     diffuse 文件名含 Eye 而被错误转换成 bump。
     """
@@ -1376,18 +2379,26 @@ def apply_toon_shader_conversion(out_sub, material_semantics=None):
         if not diffuse_match:
             continue
         material_name = os.path.splitext(filename)[0]
+        if allowed_bump_materials is not None and material_name not in allowed_bump_materials:
+            continue
         semantic_name = material_semantics.get(material_name, material_name)
         # GFA keeps the actual eye surfaces on material simple. Converting them
         # to bump/full_specular changes their render path and, together with
         # alpha flags, produces depth/sorting artifacts around the sclera.
-        eye_names = (material_name, semantic_name)
-        if any(_is_pupil_layer(name)
-               or _is_sclera_layer(name)
-               or _is_eye_shadow_layer(name)
-               or _is_eye_lid_layer(name)
-               for name in eye_names):
+        diffuse_stem = diffuse_match.group(1)
+        if not _toon_shader_would_convert(material_name, semantic_name,
+                                          diffuse_stem):
             continue
-        material_type = _toon_diffuse_type(diffuse_match.group(1))
+        _probe = '%s %s %s' % (material_name, semantic_name, diffuse_stem)
+        if re.search(r'(weapon|grenade|sword|gun|cannon|rifle|pistol|武器|枪|銃)',
+                     _probe, re.I):
+            continue
+        bump_tok = re.search(r'\{bump\s+"([^"]+)"\}', content, re.IGNORECASE)
+        if (re.search(r'\{material\s+bump\b', content, re.IGNORECASE)
+                and bump_tok and not bump_tok.group(1).startswith('$/')):
+            continue
+        material_type = _toon_diffuse_type(
+            diffuse_stem, semantic_name, material_name)
         if material_type is None:
             continue
         content, header_count = re.subn(
@@ -1406,7 +2417,8 @@ def apply_toon_shader_conversion(out_sub, material_semantics=None):
             additions.append('\t{height "%s"}\n' % _TOON_HEIGHT_REF)
         if not re.search(r'\{full_specular(?:\s|})', content, re.IGNORECASE):
             additions.append('\t{full_specular}\n')
-        if material_type == 'hair':
+        if (material_type == 'hair'
+                and material_name not in (preserved_alpha_materials or ())):
             if re.search(r'\{blend\s+', content, re.IGNORECASE):
                 content = re.sub(
                     r'(\{blend\s+)[^\s{}]+', r'\1test', content,
@@ -1537,8 +2549,11 @@ MESH_FLAG_TWO_SIDED = 0x0001
 MESH_FLAG_ALPHA = 0x0002
 MESH_FLAG_LIGHT = 0x0004
 MESH_FLAG_SKINNED = 0x0010
+MESH_FLAG_BUMP = 0x0100
 MESH_FLAG_MATERIAL = 0x0400
 MESH_FLAG_SUBSKIN = 0x0800
+GAME_SKIN_STRIDE = 40
+GAME_SKIN_BUMP_STRIDE = 56
 
 pack_I = struct.Struct("I").pack
 pack_H = struct.Struct("H").pack
@@ -1603,7 +2618,8 @@ def _export_skin_slot_map(mesh_obj):
 
 
 def _sanitize_name(name):
-    return re.sub(r'[^A-Za-z0-9_\-\.]', '_', name)
+    aliased = apply_cjk_aliases(name)
+    return re.sub(r'[^A-Za-z0-9_\-\.]', '_', aliased)
 
 
 _ENTITY_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
@@ -1648,10 +2664,32 @@ def _assert_output_does_not_delete_source_textures(out_sub, mesh):
                     "mowas2.err.output_overwrites_source_texture", path=source))
 
 
-def sanitize_materials():
+def sanitize_materials(materials=None):
+    """Make only the supplied material names filesystem-safe.
+
+    The old implementation walked ``bpy.data.materials``.  A character export
+    in one scene could therefore rename unrelated materials in every other
+    scene, and a failed export left those global names changed.  Keep the
+    no-argument form for older callers, but the pipeline passes its mesh's
+    material slots explicitly and preserves their names for the duration of a
+    single export.
+    """
     renamed = {}
-    for mat in list(bpy.data.materials):
-        new = _sanitize_name(mat.name)
+    from .export_files import generated_device_stem
+    if materials is None:
+        materials = bpy.data.materials
+    seen = set()
+    for mat in list(materials):
+        if mat is None:
+            continue
+        try:
+            key = mat.as_pointer()
+        except (AttributeError, ReferenceError, RuntimeError):
+            key = id(mat)
+        if key in seen:
+            continue
+        seen.add(key)
+        new = generated_device_stem(_sanitize_name(mat.name), '_mat')
         if new != mat.name:
             i = 1
             base = new
@@ -1661,6 +2699,46 @@ def sanitize_materials():
             renamed[mat.name] = new
             mat.name = new
     return renamed
+
+
+@contextmanager
+def _preserve_export_material_state(mesh):
+    """Scope exporter-only names and metadata without touching user datablocks."""
+    materials = [mat for mat in getattr(getattr(mesh, 'data', None),
+                                        'materials', ()) if mat is not None]
+    names = []
+    semantics = []
+    semantic_key = 'mowas2_material_semantic_name'
+    for material in materials:
+        names.append((material, str(material.name)))
+        try:
+            present = semantic_key in material
+            value = material.get(semantic_key) if present else None
+        except (AttributeError, ReferenceError, RuntimeError, TypeError):
+            present, value = False, None
+        semantics.append((material, present, value))
+    try:
+        yield
+    finally:
+        # Datablock names are shared with every scene.  Always restore them;
+        # exported filenames already contain the temporary safe names.
+        for material, name in names:
+            try:
+                material.name = name
+            except (AttributeError, ReferenceError, RuntimeError):
+                pass
+        # The semantic property is an exporter cache needed only while the
+        # temporary safe names are active.  Restore it on success as well as
+        # failure so a later operation cannot inherit a half-exported naming
+        # decision if commit fails after staging.
+        for material, present, value in semantics:
+            try:
+                if present:
+                    material[semantic_key] = value
+                else:
+                    material.pop(semantic_key, None)
+            except (AttributeError, ReferenceError, RuntimeError, TypeError):
+                pass
 
 
 def _material_diffuse_image(mat):
@@ -1690,7 +2768,50 @@ def _image_has_staging_payload(image):
         return False
 
 
-def _stage_pipeline_diffuse(texture_stager, material):
+def _stage_constant_diffuse(texture_stager, material):
+    """Encode known constant surface colours, without baking procedural graphs."""
+    color = material.diffuse_color
+    tree = material.node_tree if material.use_nodes else None
+    if tree is not None:
+        shader = tree.nodes.get('mmd_shader')
+        color_input = shader.inputs.get('Diffuse Color') if shader else None
+        alpha_input = shader.inputs.get('Alpha') if shader else None
+        if shader is None:
+            outputs = [node for node in tree.nodes
+                       if node.type == 'OUTPUT_MATERIAL' and node.is_active_output]
+            links = outputs[0].inputs['Surface'].links if len(outputs) == 1 else ()
+            shader = links[0].from_node if len(links) == 1 else None
+            if shader is None or shader.type != 'BSDF_PRINCIPLED':
+                return None
+            color_input = shader.inputs.get('Base Color')
+            alpha_input = shader.inputs.get('Alpha')
+        if (color_input is None or alpha_input is None
+                or color_input.is_linked or alpha_input.is_linked):
+            return None
+        color = tuple(color_input.default_value[:3]) + (alpha_input.default_value,)
+    # Shader constants are scene-linear; byte image pixels are encoded sRGB.
+    # MMD viewport diffuse_color includes ambient shading, so use its shader
+    # Diffuse Color above and never multiply that display colour a second time.
+    rgb = [max(0.0, min(1.0, float(value))) for value in color[:3]]
+    encoded = [12.92 * value if value <= 0.0031308
+               else 1.055 * value ** (1.0 / 2.4) - 0.055 for value in rgb]
+    encoded.append(max(0.0, min(1.0, float(color[3]))))
+    rgba = tuple(int(value * 255.0 + 0.5) for value in encoded)
+    token = ''.join('%02x' % value for value in rgba)
+    image = bpy.data.images.new('gem2_solid_' + token, 4, 4, alpha=True)
+    try:
+        image.pixels = [value / 255.0 for value in rgba] * 16
+        image.file_format = 'PNG'
+        # A temporary image pointer can be recycled. Keep its colour in the
+        # staging identity so another constant cannot reuse a stale image ref.
+        return texture_stager.stage(
+            image, source_label=material.name, role='diffuse',
+            variant='constant-diffuse-' + token)
+    finally:
+        bpy.data.images.remove(image)
+
+
+def _stage_pipeline_diffuse(texture_stager, material, source_alpha=False):
     """Stage a diffuse image, retaining the legacy no-payload fallback.
 
     The original one-click PMX exporter ignored stale image paths and emitted the
@@ -1698,16 +2819,188 @@ def _stage_pipeline_diffuse(texture_stager, material):
     file, packed payload, or Blender pixel buffer. Real staging failures for
     exportable images remain fatal.
     """
+    if material.get('gem2_nz_surface') == 'nz-ue3-pbr-1':
+        from .nz_materials import stage_diffuse
+        ref = stage_diffuse(texture_stager, material)
+        if ref is not None:
+            return ref, None
     image = _material_diffuse_image(material)
     if image is None:
-        return None, None
+        ref = _stage_constant_diffuse(texture_stager, material)
+        if source_alpha and ref is not None:
+            from .source_opacity import source_recipe
+            recipe = source_recipe(material, None)
+            if recipe is not None:
+                ref['_gem2_source_opacity'] = recipe
+        return ref, None
     if not _image_has_staging_payload(image):
         return None, {
             'material': material.name,
             'image': image.name,
             'source': resolved_image_path(image) or '<no filepath>',
         }
-    return texture_stager.stage(image, source_label=material.name), None
+    if source_alpha:
+        from .source_opacity import stage_source_alpha
+        ref=stage_source_alpha(texture_stager,material,image)
+        if ref is not None:return ref,None
+    return texture_stager.stage(
+        image, source_label=material.name, role='diffuse'), None
+
+
+def _material_is_protected_eye(material, semantic_name=None):
+    if material is None:
+        return False
+    probes = (semantic_name or material.name, material.name)
+    return any(_is_pupil_layer(name)
+               or _is_sclera_layer(name)
+               or _is_eye_shadow_layer(name)
+               or _is_eye_lid_layer(name)
+               for name in probes)
+
+
+def _material_has_bump_or_specular(material):
+    if material is None:
+        return False
+    for role in ('bump', 'specular'):
+        image = resolve_material_image(material, role)
+        if image is not None and _image_has_staging_payload(image):
+            return True
+    return False
+
+
+def _mesh_can_write_tangents(mesh):
+    uv_layer = getattr(mesh, 'uv_layers', None)
+    active = uv_layer.active if uv_layer is not None else None
+    if active is None:
+        return False
+    try:
+        mesh.calc_loop_triangles()
+        mesh.calc_tangents(uvmap=active.name)
+        mesh.free_tangents()
+        return True
+    except Exception as exc:
+        print('[export] calc_tangents unavailable; keep simple materials:', exc)
+        return False
+
+
+def _toon_shader_would_convert(material_name, semantic_name=None, diffuse=None):
+    """True when apply_toon_shader_conversion would rewrite this MTL to bump.
+
+    GFA ToonShaderConvert classifies by the *diffuse token*, not the material
+    name. Eyes stay simple by material/semantic name even if the texture is
+    called head_eye_*.
+    """
+    probes = (semantic_name or material_name, material_name)
+    if any(_is_pupil_layer(name)
+           or _is_sclera_layer(name)
+           or _is_eye_shadow_layer(name)
+           or _is_eye_lid_layer(name)
+           for name in probes if name):
+        return False
+    return _toon_diffuse_type(diffuse, semantic_name, material_name) is not None
+
+
+def _collect_pipeline_bump_materials(mesh, skip_mats=None,
+                                     material_semantics=None,
+                                     toon_shader=False):
+    """Materials that should take the hidden one-click bump branch.
+
+    Real Blender/imported bump maps are collected here. Toon-forced bump is
+    added later from staged diffuse stems so PLY flags match the MTL rewrite.
+    """
+    from .mtl_io import material_wants_bump
+
+    skip = set(skip_mats or ())
+    semantics = material_semantics or {}
+    names = set()
+    for material in getattr(mesh, 'materials', []) or ():
+        if not material or material.name in skip:
+            continue
+        semantic = semantics.get(material.name, material.name)
+        if _material_is_protected_eye(material, semantic):
+            continue
+        if material_wants_bump(material):
+            names.add(material.name)
+    return names
+
+
+_PLACEHOLDER_ROLE_IMAGES = {}
+
+
+def _placeholder_role_image(role):
+    cached = _PLACEHOLDER_ROLE_IMAGES.get(role)
+    if cached is not None:
+        try:
+            cached.size
+            return cached
+        except (ReferenceError, AttributeError):
+            pass
+    color = ((0.5, 0.5, 1.0, 1.0) if role == 'bump'
+             else (0.25, 0.25, 0.25, 1.0))
+    image = bpy.data.images.new('gem2_placeholder_%s' % role, 4, 4, alpha=True)
+    image.pixels = list(color) * 16
+    image.file_format = 'PNG'
+    _PLACEHOLDER_ROLE_IMAGES[role] = image
+    return image
+
+
+def _stage_pipeline_role(texture_stager, material, role, required=False):
+    image = resolve_material_image(material, role)
+    if image is not None and _image_has_staging_payload(image):
+        source_info = None
+        if role == 'bump':
+            from .source_materials import normal_source_info
+            source_info = normal_source_info(material, image)
+        variant = normal_staging_variant(image, source_info) if source_info else ''
+        ref = texture_stager.stage(
+            image, source_label='%s:%s' % (material.name, role),
+            role=role, variant=variant)
+        if source_info:
+            ref['source_normal_encoding'] = source_info['encoding']
+            ref['normal_confidence'] = source_info['confidence']
+        return ref
+    if not required:
+        return None
+    placeholder = _placeholder_role_image(role)
+    variant = (normal_staging_variant(placeholder, {'encoding': 'rgb-opengl'})
+               if role == 'bump' else '')
+    ref = texture_stager.stage(
+        placeholder,
+        source_label='%s:%s-placeholder' % (material.name, role),
+        role=role, variant=variant)
+    if role == 'bump':
+        ref['source_normal_encoding'] = 'rgb-opengl'
+        ref['normal_confidence'] = 'generated-placeholder'
+    return ref
+
+
+def _format_pipeline_mtl(diffuse, blend, bump=None, specular=None):
+    """Write simple or bump MTL, keeping the existing blend/alpharef contract."""
+    if bump or specular:
+        lines = [
+            '{material bump',
+            '\t{diffuse "%s"}' % diffuse,
+        ]
+        if bump:
+            lines.append('\t{bump "%s"}' % bump)
+        if specular:
+            lines.append('\t{specular "%s"}' % specular)
+        lines.append('\t{color "255 255 255 255"}')
+    else:
+        lines = [
+            '{material simple',
+            '\t{diffuse "%s"}' % diffuse,
+        ]
+    if blend == 'test':
+        lines.extend((
+            '\t{alpharef 127}',
+            '\t{blend test}',
+            '\t{alphatocoverage}',
+        ))
+    else:
+        lines.append('\t{blend %s}' % (blend or 'none'))
+    lines.append('}')
+    return '\n'.join(lines) + '\n'
 
 
 def _material_diffuse_path(mat):
@@ -1777,10 +3070,10 @@ GOH_GFA_SKIP_HEAD_NORM = False
 
 # ═══════════════════════════════════════════════════════════════
 
-def _goh_hand_split():
+def _goh_hand_split(scene=None):
     """运行时读取手部分指开关（场景属性优先，其次模块常量）。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             return bool(sc.mowas2_props.goh_hand_split)
     except Exception:
@@ -1788,22 +3081,68 @@ def _goh_hand_split():
     return GOH_HAND_SPLIT
 
 
-def _goh_gfa_longarm():
-    """运行时读取长臂模板+分段缩放开关（场景属性优先，其次模块常量）。"""
+#: GOH animation-matching upper-arm length (measured: vanilla agf_feitusa and
+#: samples/goh_skin_gfa.mdl both 6.2681; the short rest is 5.3828/5.4485).
+GOH_LONG_ARM_UPPER_LEN = 6.2681
+
+
+def _target_is_long_arm_rest(tgt, tolerance=0.15):
+    """True when the target rest actually carries GOH's animated arm length.
+
+    Measured from the bones rather than the MDL filename, so an explicitly
+    selected custom long-arm skin is recognised too. GOH .anm reproduces the
+    forearm exactly on this rest (fore_ratio 1.0000) and stretches it 8-9% on
+    the short one, so any pass that assumes GOH segment lengths must key off
+    the real rest instead of the panel toggle.
+    """
+    if tgt is None or getattr(tgt, 'type', '') != 'ARMATURE':
+        return False
     try:
-        sc = bpy.context.scene
+        bones = tgt.data.bones
+        for side in ('l', 'r'):
+            first = bones.get('hand1' + side)
+            second = bones.get('hand2' + side)
+            if first is None or second is None:
+                continue
+            length = (tgt.matrix_world @ second.head_local
+                      - tgt.matrix_world @ first.head_local).length
+            if abs(length - GOH_LONG_ARM_UPPER_LEN) <= tolerance:
+                return True
+    except (AttributeError, KeyError, ReferenceError, RuntimeError):
+        return False
+    return False
+
+
+def _goh_gfa_longarm(scene=None):
+    """运行时读取长臂模板+分段缩放开关（场景属性优先，其次模块常量）。
+
+    Route-aware and read-only. MOWAS2 owns an explicit skeleton contract and
+    must ignore the GOH short/long selector, but it used to enforce that by
+    writing ``props.goh_gfa_longarm = False``. That write was never undone when
+    the user switched back to GOH, so one MOWAS2 export left every later GOH
+    export silently on the short-arm rest (upper 5.3828 vs the animation's
+    6.2681). Deciding here instead of mutating keeps the user's setting intact.
+    """
+    if current_export_route() == 'MOWAS2':
+        return False
+    try:
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
-            if hasattr(sc.mowas2_props, 'goh_gfa_longarm'):
-                return bool(sc.mowas2_props.goh_gfa_longarm)
+            props = sc.mowas2_props
+            if (current_export_route()
+                    or str(getattr(props, 'export_route', ''))) == 'MOWAS2':
+                return False
+            if hasattr(props, 'goh_gfa_longarm'):
+                return bool(props.goh_gfa_longarm)
     except Exception:
         pass
     return GOH_GFA_LONGARM
 
 
-def _goh_enlarge_head():
+def _goh_enlarge_head(scene=None):
     """读取 N 面板的可选头部放大开关。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             return bool(getattr(sc.mowas2_props, 'goh_enlarge_head', False))
     except Exception:
@@ -1811,11 +3150,11 @@ def _goh_enlarge_head():
     return False
 
 
-def _goh_head_scale():
+def _goh_head_scale(scene=None):
     """读取头部放大倍率，限制在 0.9~1.5 的可调范围（无硬性上限，
     1.25 上限只是原 UI 的保守取值，Blender 的 pose scale 无限制）。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props, 'goh_head_scale', 1.06))
             return max(0.9, min(1.5, value))
@@ -1824,10 +3163,10 @@ def _goh_head_scale():
     return 1.06
 
 
-def _goh_head_neck_follow():
+def _goh_head_neck_follow(scene=None):
     """头部倍率对颈部和同网格颈饰的径向跟随比例。0=不跟随，1=完全跟随。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props,
                                   'goh_head_neck_follow', 0.0))
@@ -1837,10 +3176,10 @@ def _goh_head_neck_follow():
     return 0.0
 
 
-def _goh_alpha_test_mode():
+def _goh_alpha_test_mode(scene=None):
     """读取透明材质模式；True=GOH alpharef/blend test。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             return bool(getattr(sc.mowas2_props,
                                 'goh_alpha_test',
@@ -1850,10 +3189,21 @@ def _goh_alpha_test_mode():
     return GOH_ALPHA_TEST_TRANSPARENT
 
 
-def _goh_fix_pupil_depth():
+def _goh_face_decal_cutout(scene=None):
+    """FlatFace: face overlays keep DXT5 alpha but MTL uses blend test."""
+    try:
+        sc = scene or bpy.context.scene
+        if sc and hasattr(sc, 'mowas2_props'):
+            return bool(getattr(sc.mowas2_props, 'goh_face_decal_cutout', False))
+    except Exception:
+        pass
+    return False
+
+
+def _goh_fix_pupil_depth(scene=None):
     """是否自动把陷入眼白或与眼白近共面的瞳孔层推出。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             return bool(getattr(sc.mowas2_props,
                                 'goh_fix_pupil_depth', True))
@@ -1862,10 +3212,10 @@ def _goh_fix_pupil_depth():
     return True
 
 
-def _goh_pupil_clearance():
+def _goh_pupil_clearance(scene=None):
     """瞳孔表面相对眼白的最小间距（GOH 模型空间单位）。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props,
                                   'goh_pupil_clearance', 0.006))
@@ -1875,10 +3225,10 @@ def _goh_pupil_clearance():
     return 0.006
 
 
-def _goh_ik_updown_enabled():
+def _goh_ik_updown_enabled(scene=None):
     """读取 ik_updown 对应 UpperBody2 区域的额外缩放开关。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             return bool(getattr(sc.mowas2_props,
                                 'goh_ik_updown_scale',
@@ -1888,10 +3238,10 @@ def _goh_ik_updown_enabled():
     return GOH_IK_UPDOWN_SCALE
 
 
-def _goh_ik_updown_multiplier():
+def _goh_ik_updown_multiplier(scene=None):
     """读取 GFA 自动基准之上的 ik_updown 区域倍率。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props,
                                   'goh_ik_updown_multiplier',
@@ -1902,10 +3252,10 @@ def _goh_ik_updown_multiplier():
     return GOH_IK_UPDOWN_MULTIPLIER
 
 
-def _goh_foot_scale():
+def _goh_foot_scale(scene=None):
     """读取脚部尺寸倍率。1.0 = 保持当前贴地压缩行为。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props, 'goh_foot_scale', 1.0))
             return max(0.7, min(2.0, value))
@@ -1914,10 +3264,10 @@ def _goh_foot_scale():
     return 1.0
 
 
-def _goh_shoulder_scale():
+def _goh_shoulder_scale(scene=None):
     """读取旧版视觉肩宽；v4 仅用于识别/迁移旧快照。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props,
                                   'goh_shoulder_scale', 1.0))
@@ -1927,10 +3277,67 @@ def _goh_shoulder_scale():
     return 1.0
 
 
-def _goh_foot1_spacing():
-    """读取髋宽倍率；目标 rest 始终不变。默认略外移以贴近 GOH 髋骨。"""
+def _goh_kk_collar_soften_enabled(scene=None):
+    """The v34 Plan-C shoulder keeps the source collar boundary intact.
+
+    The old 44-vertex neck→chest transfer was useful before continuous source
+    arm weights, but in the narrow skeleton path it can make a visible chest /
+    shoulder ring. Keep the legacy behavior for other modes.
+    """
+    return _goh_shoulder_mode(scene) != 'SKELETON'
+
+
+def _goh_lower_body_policy(scene=None):
+    """Resolve GOH-only shape policy from the actual animation target.
+
+    During Plan C both the original target and its temporary narrow clone
+    exist. Ignore the clone so a two-armature scene cannot bypass the policy.
+    The panel route is only a fallback before a target has been constructed.
+    """
+    from .goh_pipeline import lower_body_shape_policy
+    scene = scene or bpy.context.scene
+    route = _goh_route_from_scene(scene=scene)
+    if not route:
+        props = getattr(scene, 'mowas2_props', None)
+        route = getattr(props, 'export_route', '')
+    return lower_body_shape_policy(route, _goh_shoulder_mode(scene))
+
+
+def _goh_preserve_narrow_lower_body(scene=None):
+    from .goh_pipeline import GOH_NARROW_LOWER_BODY_POLICY
+    return _goh_lower_body_policy(scene) == GOH_NARROW_LOWER_BODY_POLICY
+
+
+def _goh_lower_body_needs_rebuild(mesh, scene=None):
+    from .goh_pipeline import (
+        GOH_LEGACY_LOWER_BODY_POLICY, GOH_LOWER_BODY_POLICY_PROPERTY,
+    )
+    return (bool(mesh.get('mowas2_frozen'))
+             and mesh.get(GOH_LOWER_BODY_POLICY_PROPERTY,
+                          GOH_LEGACY_LOWER_BODY_POLICY) != _goh_lower_body_policy(scene))
+
+
+def _goh_stamp_lower_body_policy(mesh, scene=None):
+    from .goh_pipeline import GOH_LOWER_BODY_POLICY_PROPERTY
+    if _goh_preserve_narrow_lower_body(scene):
+        mesh[GOH_LOWER_BODY_POLICY_PROPERTY] = _goh_lower_body_policy(scene)
+    elif GOH_LOWER_BODY_POLICY_PROPERTY in mesh:
+        del mesh[GOH_LOWER_BODY_POLICY_PROPERTY]
+
+
+def _assert_goh_lower_body_current(mesh, scene=None):
+    if _goh_lower_body_needs_rebuild(mesh, scene):
+        raise RuntimeError(
+            '窄肩下半身策略已更新，当前模型仍有旧版烘焙变形。'
+            '请从该模型自己的原 PMX 执行步骤3重新对齐；不要使用残留的其他 PMX 路径。')
+
+
+def _goh_foot1_spacing(scene=None):
+    """读取有效髋宽倍率；GOH 窄肩不附带下半身塑形。"""
+    if _goh_preserve_narrow_lower_body(scene):
+        return 1.0
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props,
                                   'goh_foot1_spacing', 1.06))
@@ -1940,9 +3347,11 @@ def _goh_foot1_spacing():
     return 1.06
 
 
-def _goh_thigh_width():
+def _goh_thigh_width(scene=None):
+    if _goh_preserve_narrow_lower_body(scene):
+        return 1.0
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props, 'goh_thigh_width', 1.04))
             return max(0.70, min(2.00, value))
@@ -1951,9 +3360,11 @@ def _goh_thigh_width():
     return 1.04
 
 
-def _goh_calf_width():
+def _goh_calf_width(scene=None):
+    if _goh_preserve_narrow_lower_body(scene):
+        return 1.0
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props, 'goh_calf_width', 1.03))
             return max(0.20, min(5.00, value))
@@ -1962,9 +3373,12 @@ def _goh_calf_width():
     return 1.03
 
 
-def _goh_leg_thickness(prop_name, default=1.0):
+def _goh_leg_thickness(prop_name, default=1.0, scene=None):
+    # Narrow mode locks the pelvis, not the independent safe thigh/calf field.
+    if prop_name == 'goh_hip_thickness' and _goh_preserve_narrow_lower_body(scene):
+        return 1.0
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props, prop_name, default))
             return max(0.20, min(5.00, value))
@@ -1973,22 +3387,22 @@ def _goh_leg_thickness(prop_name, default=1.0):
     return default
 
 
-def _goh_hip_thickness():
-    return _goh_leg_thickness('goh_hip_thickness', 1.0)
+def _goh_hip_thickness(scene=None):
+    return _goh_leg_thickness('goh_hip_thickness', 1.0, scene)
 
 
-def _goh_thigh_thickness():
-    return _goh_leg_thickness('goh_thigh_thickness', 1.0)
+def _goh_thigh_thickness(scene=None):
+    return _goh_leg_thickness('goh_thigh_thickness', 1.0, scene)
 
 
-def _goh_calf_thickness():
-    return _goh_leg_thickness('goh_calf_thickness', 1.0)
+def _goh_calf_thickness(scene=None):
+    return _goh_leg_thickness('goh_calf_thickness', 1.0, scene)
 
 
-def _goh_arm_span_scale():
+def _goh_arm_span_scale(scene=None):
     """读取整臂横向间距倍率；小于 1 时左右整臂刚性向中心平移。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props,
                                   'goh_arm_span_scale', 1.0))
@@ -1998,12 +3412,12 @@ def _goh_arm_span_scale():
     return 1.0
 
 
-def _goh_torso_ik_merge():
+def _goh_torso_ik_merge(scene=None):
     """读取腰腹 IK 降低影响开关：把 ik_leftright 权重按保留比例并入
     ik_updown，缓解 90° 弯腰时双骨交界拉伸（GOH 原版躯干几乎全挂
     ik_updown，ik_leftright 仅 0-3.5%）。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             return bool(getattr(sc.mowas2_props,
                                 'goh_torso_ik_merge', False))
@@ -2012,10 +3426,10 @@ def _goh_torso_ik_merge():
     return False
 
 
-def _goh_iklr_keep():
+def _goh_iklr_keep(scene=None):
     """ik_leftright 保留比例：1.0=完全不改，0.05=几乎全并入 ik_updown。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props, 'goh_iklr_keep', 0.5))
             return max(0.05, min(1.0, value))
@@ -2024,11 +3438,11 @@ def _goh_iklr_keep():
     return 0.5
 
 
-def _goh_hand_clamp():
+def _goh_hand_clamp(scene=None):
     """读取手掌链比值钳制开关：部分模型手链过度拉伸会把指根
     从腕部推开导致腕掌断开；开启后按 GOH_HAND_RATIO_CLAMP 钳制。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             return bool(getattr(sc.mowas2_props,
                                 'goh_hand_clamp', False))
@@ -2037,10 +3451,10 @@ def _goh_hand_clamp():
     return False
 
 
-def _goh_wrist_stitch():
+def _goh_wrist_stitch(scene=None):
     """GF2/MMD 腕锚复位与 hand_rot1 权重过渡总开关。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             return bool(getattr(sc.mowas2_props,
                                 'goh_wrist_stitch', True))
@@ -2049,12 +3463,12 @@ def _goh_wrist_stitch():
     return True
 
 
-def _goh_finger_curl():
+def _goh_finger_curl(scene=None):
     """标准 MMD 源的手指内握卷曲开关。MMD 手指只有 2 节，统一应用
     GFA 40° 卷曲在一些模型上会外翻（Shinku 实测），默认关闭；
     需要内握的模型可手动开启。KK/KKS 分支不受此开关影响。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             return bool(getattr(sc.mowas2_props,
                                 'goh_finger_curl', False))
@@ -2074,21 +3488,27 @@ def _mirror_swap(name):
     return name
 
 
-def pmx_vg_to_gem2(pmx_name, mirrored):
-    # 手铐配件: 源模型手铐挂 GEM2 腕部 slot 骨 ca_slot06/07 (世界 Y±11.8,
-    # 与 Wrist_L/R 同点 = 手腕位置), 无 GFA 映射 → 必须先于 gfa 判空处理,
-    # 否则骨铸造会把它们上卷到最近映射祖先前臂 hand2 → 手铐不随腕关节转
-    # (弯曲姿态下手铐留在前臂、与手分离)。直接映射到腕关节 hand_rot1
-    # (与 Wrist 同款, 镜像换名)。实测: ca_slot06=左腕(+Y), ca_slot07=右腕(-Y),
-    # 仅手铐材质使用, 零副作用。
-    if pmx_name == 'ca_slot06':
-        return [('hand_rot1r' if mirrored else 'hand_rot1l', 1.0)]
-    if pmx_name == 'ca_slot07':
-        return [('hand_rot1l' if mirrored else 'hand_rot1r', 1.0)]
+def _goh_hand_profile(scene=None):
+    from .goh_hand_profile import effective_profile
+    scene = scene or bpy.context.scene
+    props = getattr(scene, 'mowas2_props', None)
+    return effective_profile(
+        current_export_route() or getattr(props, 'export_route', ''),
+        _goh_hand_split(scene),
+        getattr(props, 'goh_hand_profile', 'LEGACY'))
+
+
+def pmx_vg_to_gem2(pmx_name, mirrored, scene=None):
+    # KK ca_slotNN identifies a configurable accessory slot, not a body part.
+    # bone_casting resolves its source ancestry before this name-only mapping.
     gfa = resolve_pmx_bone(pmx_name)
     if not gfa:
         return None
-    _split = _goh_hand_split()
+    _split = _goh_hand_split(scene)
+    from .goh_hand_profile import finger_mapping
+    hand_mapping = finger_mapping(gfa, _goh_hand_profile(scene), mirrored)
+    if hand_mapping is not None:
+        return hand_mapping
     # 腕骨：MOWAS2 版腕关节是 hand_rot1（样板 SKIN 中实际收权重的骨）。
     # GOH 版 (GOH_HAND_SPLIT): 原版 GOH 皮肤手部 palm1 才是主权重骨
     # (hand_rot1 仅 64/12 过渡顶点), GFA 表 Wrist→Palm1 → 走映射表 palm1
@@ -2111,7 +3531,7 @@ def pmx_vg_to_gem2(pmx_name, mirrored):
 def is_source_mirrored(src, tgt):
     """源 Eye_L 与目标左脚(foot1l)异侧 ⇒ 源镜像（L/R 需换名）。"""
     def wpos(arm, name):
-        return arm.matrix_world @ arm.pose.bones[name].head
+        return _rest_wpos(arm, name) if arm is tgt else _wpos(arm, name)
     try:
         eye_l = wpos(src, 'Eye_L')
         foot_l = wpos(tgt, 'foot1l')
@@ -2216,8 +3636,8 @@ def _mesh_parent_local_inverse(arm_obj):
     if mdl_path and os.path.isfile(mdl_path):
         try:
             from .ply_io import _parse_bones_flat, _precompute_bone_world_mats
-            with open(mdl_path, 'r', encoding='utf-8', errors='ignore') as handle:
-                bones, parsed_parent = _parse_bones_flat(handle.read())
+            from .mdl_resources import read_resource_text
+            bones, parsed_parent = _parse_bones_flat(read_resource_text(mdl_path))
             parsed_mats = _precompute_bone_world_mats(bones)
             if parsed_parent in parsed_mats:
                 mesh_world = parsed_mats[parsed_parent]
@@ -2233,8 +3653,13 @@ def _mesh_parent_local_inverse(arm_obj):
     raise RuntimeError(_("mowas2.err.mesh_parent_matrix_missing"))
 
 
+from .export_options import readable_mesh_export as _readable_mesh_export
+
+
+@_readable_mesh_export
 def _build_game_export_data(mesh_obj, arm_obj, skip_mats=None, log=False,
-                            preserve_source_splits=False):
+                            preserve_source_splits=False, bump_mats=None,
+                            toon_shader=False):
     """Build the indexed 40-byte records consumed by ``export_ply_game``.
 
     Coincident source vertices may share one stable skin-weight prefix, but each
@@ -2246,6 +3671,8 @@ def _build_game_export_data(mesh_obj, arm_obj, skip_mats=None, log=False,
     every imported split weight.
     """
     mesh = mesh_obj.data
+    from .sphere_uv import sphere_uv_layer, secondary_uv
+    extra_uv = sphere_uv_layer(mesh)
     mesh.update()
     mesh.calc_loop_triangles()
     loop_tris = mesh.loop_triangles
@@ -2276,16 +3703,48 @@ def _build_game_export_data(mesh_obj, arm_obj, skip_mats=None, log=False,
     uv_layer = mesh.uv_layers.active
     if uv_layer is None:
         raise RuntimeError(_("mowas2.err.no_uv_layer"))
+    if bump_mats is None:
+        bump_mats = _collect_pipeline_bump_materials(
+            mesh, skip_mats, toon_shader=toon_shader)
+    else:
+        bump_mats = set(bump_mats)
+    write_tangents = bool(bump_mats)
+    if write_tangents:
+        try:
+            mesh.calc_tangents(uvmap=uv_layer.name)
+        except Exception as exc:
+            print('[export] calc_tangents failed; keep simple geometry:', exc)
+            write_tangents = False
+            bump_mats = set()
 
     game_normals = _build_game_normals(mesh, visible_loop_tris, log=log)
     parent_inv, parent_name = _mesh_parent_local_inverse(arm_obj)
     mesh_to_ply = parent_inv @ mesh_obj.matrix_world
+    linear_determinant = float(mesh_to_ply.to_3x3().determinant())
+    if abs(linear_determinant) <= 1.0e-8:
+        raise RuntimeError('Mesh-to-PLY transform is singular during skinned export')
+    # A reflected mesh-to-PLY transform already flips the geometric face normal.
+    # Reverse indices only for a proper (positive-determinant) transform; doing
+    # it unconditionally makes normals disagree on the positive path.
+    reverse_winding = linear_determinant > 0.0
     normal_to_ply = mesh_to_ply.to_3x3().inverted().transposed()
 
     vertex_positions = [mesh_to_ply @ vertex.co for vertex in mesh.vertices]
     position_bytes = [pack_fff(pos.x, pos.y, pos.z)
                       for pos in vertex_positions]
-    if preserve_source_splits:
+    from . import hs2_skin_weights
+    hs2_rows = None
+    hs2_wrist_sample = None
+    if hs2_skin_weights.applies(mesh_obj):
+        hs2_rows, hs2_report = hs2_skin_weights.mesh_rows(
+            mesh_obj, [g.name for g in mesh_obj.vertex_groups])
+        from .hs2_combat_skin import wrist_surface_sampler
+        hs2_wrist_sample = wrist_surface_sampler(
+            mesh_obj, vertex_positions, hs2_rows, [g.name for g in mesh_obj.vertex_groups])
+        hs2_rows = hs2_skin_weights.influences(hs2_rows)
+        if log and hs2_report['vertices']:
+            print('[hs2-skin] continuous native two-bone projection:', hs2_report)
+    if preserve_source_splits or hs2_rows is not None:
         representative_indices = list(range(len(mesh.vertices)))
     else:
         representative_by_position = {}
@@ -2298,28 +3757,28 @@ def _build_game_export_data(mesh_obj, arm_obj, skip_mats=None, log=False,
     for vertex_index, _vertex in enumerate(mesh.vertices):
         representative = representative_indices[vertex_index]
         weight_vertex = mesh.vertices[representative]
-        groups = sorted(weight_vertex.groups,
-                        key=lambda group: -group.weight)[:2]
-        groups = [group for group in groups if group.weight > 1e-6]
+        groups = (hs2_rows[representative] if hs2_rows is not None else
+                  sorted(((float(g.weight), g.group) for g in weight_vertex.groups
+                          if g.weight > 1e-6), key=lambda item: -item[0])[:2])
         prefix = bytearray(position_bytes[vertex_index])
         if not groups:
             prefix.extend(pack_f(1.0))
             prefix.extend(pack_BBBB(0, 0, 0, 0))
         elif len(groups) == 1:
-            group_name = mesh_obj.vertex_groups[groups[0].group].name
+            group_name = mesh_obj.vertex_groups[groups[0][1]].name
             slot = slot_by_name.get(group_name)
             if slot is None or slot > 255:
                 raise RuntimeError('PLY skin group index exceeds uint8')
             prefix.extend(pack_f(1.0))
             prefix.extend(pack_BBBB(slot, 0, 0, 0))
         else:
-            group_names = [mesh_obj.vertex_groups[group.group].name
+            group_names = [mesh_obj.vertex_groups[group[1]].name
                            for group in groups[:2]]
             slots = tuple(slot_by_name.get(name, 0) for name in group_names)
             if not slots[0] or not slots[1] or max(slots) > 255:
                 raise RuntimeError('PLY skin group index exceeds uint8')
-            total = groups[0].weight + groups[1].weight
-            prefix.extend(pack_f(groups[0].weight / total))
+            total = groups[0][0] + groups[1][0]
+            prefix.extend(pack_f(groups[0][0] / total))
             prefix.extend(pack_BBBB(slots[0], slots[1], 0, 0))
         vertex_prefixes.append(bytes(prefix))
 
@@ -2388,6 +3847,33 @@ def _build_game_export_data(mesh_obj, arm_obj, skip_mats=None, log=False,
             name = (material.name if material else '').casefold()
             return re.sub(r'\.\d{3}$', '', name)
 
+        def _oriented_face(tri):
+            # Match the complete encoded corner content, in cyclic order.
+            # Sorting positions alone collapses reversed cards and UV seams.
+            corners = []
+            for loop_index, vertex_index in zip(tri.loops, tri.vertices):
+                vertex_index = int(vertex_index)
+                normal = normal_to_ply @ game_normals.get(
+                    (tri.material_index, vertex_index), mesh.loops[loop_index].normal)
+                if normal.length_squared > 1e-20:
+                    normal.normalize()
+                uv = uv_layer.data[loop_index].uv
+                record = (vertex_prefixes[vertex_index]
+                          + pack_fff(*normal) + pack_ff(float(uv.x), 1.0 - float(uv.y)))
+                if extra_uv is not None:
+                    second = secondary_uv(mesh, extra_uv, loop_index, tri.material_index)
+                    record += pack_ff(float(second.x), 1.0 - float(second.y))
+                if write_tangents:
+                    tangent = normal_to_ply @ mesh.loops[loop_index].tangent
+                    if tangent.length_squared > 1e-20:
+                        tangent.normalize()
+                    else:
+                        tangent = Vector((1.0, 0.0, 0.0))
+                    sign = float(mesh.loops[loop_index].bitangent_sign)
+                    record += pack_fff(*tangent) + pack_f(sign if abs(sign) >= 1e-6 else 1.0)
+                corners.append(record)
+            return min(tuple(corners[i:] + corners[:i]) for i in range(3))
+
         for gkey, ordinals in clusters.items():
             if len(ordinals) < 2:
                 continue
@@ -2397,12 +3883,17 @@ def _build_game_export_data(mesh_obj, arm_obj, skip_mats=None, log=False,
                                else 0,
                                visible_loop_tris[o].material_index, o))
             seen_disc = {}
+            seen_faces = set()
             next_depth = 0
             for o in ordered:
                 mi = visible_loop_tris[o].material_index
                 disc = _discriminator(mi)
+                signature = (mi, _oriented_face(visible_loop_tris[o]))
+                if signature in seen_faces:
+                    drop_ordinals.add(o)
+                    continue
+                seen_faces.add(signature)
                 if disc in seen_disc:
-                    drop_ordinals.add(o)      # same real content = pure duplicate
                     continue
                 seen_disc[disc] = next_depth
                 if next_depth:
@@ -2420,6 +3911,154 @@ def _build_game_export_data(mesh_obj, arm_obj, skip_mats=None, log=False,
     else:
         diag = 1.0
     shell_epsilon = diag * 2.0e-4
+    # Layered close-fit shells, inside → outside. No face hiding:
+    # panst/sheer < leotard/bodytights < outer clothes < socks < shoes.
+    close_fit_epsilon = diag * 1.0e-3
+    layer_of = {}
+    inner_sheer_mats = set()
+    inner_mats = set()
+    cloth_mats = set()
+    overlay_mats = set()
+    shoe_mats = set()
+    accessory_mats = set()
+    if not preserve_source_splits:
+        from .close_fit import boot_cage_slots, layer_kind
+        for material_index, material in enumerate(mesh.materials):
+            kind = layer_kind(material)
+            if not kind:
+                continue
+            layer_of[material_index] = kind
+            if kind == 'inner_sheer':
+                inner_sheer_mats.add(material_index)
+            elif kind == 'inner':
+                inner_mats.add(material_index)
+            elif kind == 'clothing':
+                cloth_mats.add(material_index)
+            elif kind == 'overlay':
+                overlay_mats.add(material_index)
+            elif kind == 'shoe':
+                shoe_mats.add(material_index)
+            elif kind == 'accessory':
+                accessory_mats.add(material_index)
+        for slot in boot_cage_slots(
+                mesh, list(shoe_mats), list(accessory_mats)):
+            shoe_mats.add(slot)
+
+    from mathutils.bvhtree import BVHTree
+    from mathutils.kdtree import KDTree
+
+    inner_points = []
+    inner_normals = []
+    inner_shell_mats = inner_sheer_mats | inner_mats
+    if inner_shell_mats:
+        for tri in visible_loop_tris:
+            if tri.material_index not in inner_shell_mats:
+                continue
+            for loop_index, vertex_index in zip(tri.loops, tri.vertices):
+                vertex_index = int(vertex_index)
+                source_normal = game_normals.get(
+                    (tri.material_index, vertex_index),
+                    mesh.loops[loop_index].normal)
+                normal = normal_to_ply @ source_normal
+                if normal.length_squared > 1e-20:
+                    normal.normalize()
+                else:
+                    continue
+                inner_points.append(vertex_positions[vertex_index].copy())
+                inner_normals.append(normal)
+    inner_tree = None
+    if inner_points:
+        inner_tree = KDTree(len(inner_points))
+        for index, point in enumerate(inner_points):
+            inner_tree.insert(point, index)
+        inner_tree.balance()
+    conduct_search = max(diag * 0.02, close_fit_epsilon * 10.0)
+
+    shoe_bvh = None
+    shoe_search = 0.0
+    if shoe_mats and (inner_sheer_mats or inner_mats or cloth_mats or overlay_mats):
+        shoe_faces = [
+            tuple(int(index) for index in tri.vertices)
+            for tri in visible_loop_tris
+            if tri.material_index in shoe_mats
+        ]
+        if shoe_faces:
+            shoe_bvh = BVHTree.FromPolygons(
+                [position.copy() for position in vertex_positions], shoe_faces)
+            from .close_fit import _scaled_search
+            shoe_search = _scaled_search(mesh, list(shoe_mats), 0.12)
+
+    # Geometry offsets belong to a material/position, not to a triangle corner.
+    # Per-face boot tests used to give the SAME sock vertex two positions at
+    # the boot rim. UV/custom-normal splits must not split geometry either.
+    offset_normals = {}
+    shell_depths = {}
+    for ordinal, tri in enumerate(visible_loop_tris):
+        if ordinal in drop_ordinals:
+            continue
+        mi = tri.material_index
+        for li, vi in zip(tri.loops, tri.vertices):
+            vi = int(vi)
+            key = (mi, position_bytes[vi])
+            source_normal = game_normals.get((mi, vi), mesh.loops[li].normal)
+            normal = normal_to_ply @ source_normal
+            if normal.length_squared > 1e-20:
+                normal.normalize()
+            offset_normals.setdefault(key, Vector())
+            offset_normals[key] += normal
+            shell_depths[key] = max(shell_depths.get(key, 0),
+                                    shell_by_ordinal.get(ordinal, 0))
+    for normal in offset_normals.values():
+        if normal.length_squared > 1e-20:
+            normal.normalize()
+    offset_cache = {}
+    shoe_fades = {}
+
+    def layer_offset(material_index, vertex_index):
+        nonlocal conducted_faces
+        position_key = position_bytes[vertex_index]
+        key = (material_index, position_key)
+        if key in offset_cache:
+            return offset_cache[key]
+        normal = offset_normals[key]
+        kind = layer_of.get(material_index)
+        position = vertex_positions[vertex_index]
+        offset = None
+        if kind == 'inner_sheer':
+            offset = normal * (close_fit_epsilon * 0.25)
+        elif kind in {'inner', 'clothing'}:
+            amount = 1.0 if kind == 'inner' else 1.35
+            offset = normal * (close_fit_epsilon * amount)
+            if inner_tree is not None:
+                _co, nearest, distance = inner_tree.find(position)
+                if nearest is not None and distance is not None and distance < conduct_search:
+                    follow = 1.0 - _smoothstep01(distance / conduct_search)
+                    conducted = (inner_normals[nearest] * close_fit_epsilon
+                                 + normal * (close_fit_epsilon * 0.55))
+                    offset = offset.lerp(conducted, follow)
+                    conducted_faces += 1
+        elif kind == 'overlay':
+            offset = normal * close_fit_epsilon
+        elif kind == 'shoe' or material_index in shoe_mats:
+            offset = normal * (close_fit_epsilon * 1.5)
+        if (offset is not None
+                and kind in {'inner_sheer', 'inner', 'clothing', 'overlay'}
+                and shoe_bvh is not None and shoe_search > 0.0):
+            if position_key not in shoe_fades:
+                _hit, _normal, _index, distance = shoe_bvh.find_nearest(
+                    position, shoe_search)
+                # Fade over the outer half of the boot neighborhood. All
+                # incident triangles share this value, including PLY parts.
+                shoe_fades[position_key] = (1.0 if distance is None else
+                    _smoothstep01((distance / shoe_search - 0.5) * 2.0))
+            offset *= shoe_fades[position_key]
+        depth = shell_depths[key]
+        if depth:
+            highlight = normal * (shell_epsilon * depth)
+            if offset is None or offset.length < highlight.length:
+                offset = highlight
+        offset_cache[key] = offset
+        return offset
 
     vertex_records = []
     record_positions = []
@@ -2427,13 +4066,20 @@ def _build_game_export_data(mesh_obj, arm_obj, skip_mats=None, log=False,
     tris_by_mat = [[] for _ in mesh.materials]
     removed_faces = 0
     shell_faces = 0
+    close_fit_faces = 0
+    conducted_faces = 0
     for ordinal, tri in enumerate(visible_loop_tris):
         if ordinal in drop_ordinals:
             removed_faces += 1
             continue
         depth = shell_by_ordinal.get(ordinal, 0)
+        kind = layer_of.get(tri.material_index)
+        in_boot_cage = tri.material_index in shoe_mats
         if depth:
             shell_faces += 1
+        if (kind in {'inner_sheer', 'inner', 'clothing', 'overlay', 'shoe'}
+                or in_boot_cage):
+            close_fit_faces += 1
         output_triangle = []
         for loop_index, vertex_index in zip(tri.loops, tri.vertices):
             vertex_index = int(vertex_index)
@@ -2443,8 +4089,8 @@ def _build_game_export_data(mesh_obj, arm_obj, skip_mats=None, log=False,
             normal = normal_to_ply @ source_normal
             if normal.length_squared > 1e-20:
                 normal.normalize()
-            if depth:
-                offset = normal * (shell_epsilon * depth)
+            offset = layer_offset(tri.material_index, vertex_index)
+            if offset is not None and offset.length_squared > 0.0:
                 pos = vertex_positions[vertex_index] + offset
                 prefix = bytearray(pack_fff(pos.x, pos.y, pos.z))
                 prefix.extend(vertex_prefixes[vertex_index][12:])
@@ -2453,10 +4099,33 @@ def _build_game_export_data(mesh_obj, arm_obj, skip_mats=None, log=False,
             else:
                 prefix = vertex_prefixes[vertex_index]
                 out_pos = vertex_positions[vertex_index]
+            if hs2_wrist_sample is not None:
+                row = hs2_wrist_sample(tri.material_index, vertex_index, out_pos)
+                if row is not None:
+                    support = sorted((i for i,value in enumerate(row) if value>0), key=lambda i: (-row[i],i))
+                    slots = [slot_by_name[mesh_obj.vertex_groups[int(i)].name] for i in support]
+                    slots += [0]*(4-len(slots))
+                    prefix = prefix[:12] + pack_f(float(row[support[0]])) + pack_BBBB(*slots)
             uv = uv_layer.data[loop_index].uv
             record = (prefix
                       + pack_fff(normal.x, normal.y, normal.z)
                       + pack_ff(float(uv.x), 1.0 - float(uv.y)))
+            if extra_uv is not None:
+                second = secondary_uv(mesh, extra_uv, loop_index, tri.material_index)
+                record += pack_ff(float(second.x), 1.0 - float(second.y))
+            if write_tangents:
+                tangent = mesh.loops[loop_index].tangent.copy()
+                tangent = normal_to_ply @ tangent
+                if tangent.length_squared > 1e-20:
+                    tangent.normalize()
+                else:
+                    tangent = Vector((1.0, 0.0, 0.0))
+                sign = float(mesh.loops[loop_index].bitangent_sign)
+                if abs(sign) < 1e-6:
+                    sign = 1.0
+                record = (record
+                          + pack_fff(tangent.x, tangent.y, tangent.z)
+                          + pack_f(sign))
             output_index = vertex_lookup.get(record)
             if output_index is None:
                 output_index = len(vertex_records)
@@ -2466,31 +4135,47 @@ def _build_game_export_data(mesh_obj, arm_obj, skip_mats=None, log=False,
             output_triangle.append(output_index)
         tris_by_mat[tri.material_index].append(tuple(output_triangle))
 
-    if log and (removed_faces or shell_faces):
+    if log and (removed_faces or shell_faces or close_fit_faces):
         print('[export] coincident-layer handling: dropped %d pure-duplicate '
-              'faces (same diffuse), shelled %d highlight faces (different '
-              'diffuse, offset %.5f along normal)'
-              % (removed_faces, shell_faces, shell_epsilon))
+              'faces (same diffuse), shelled %d highlight faces (offset %.5f), '
+              'close-fit %d faces (eps %.5f), conducted %d outer verts'
+              % (removed_faces, shell_faces, shell_epsilon,
+                 close_fit_faces, close_fit_epsilon, conducted_faces))
 
-    active_material_indices = [
-        index for index, triangles in enumerate(tris_by_mat) if triangles
-    ]
+    active_material_indices = _order_game_material_indices(
+        mesh, [index for index, triangles in enumerate(tris_by_mat)
+               if triangles])
     if log:
-        print('[export] mesh parent:', parent_name, '| mesh_to_ply:', mesh_to_ply)
+        print('[export] mesh parent:', parent_name, '| mesh_to_ply:', mesh_to_ply,
+              '| winding:', 'reversed' if reverse_winding else 'reflected-native')
         mode = ('source-split diagnostic' if preserve_source_splits
                 else 'compact game')
-        print('[export] exact 40-byte records (%s):' % mode,
+        print('[export] exact %d-byte records (%s):' % (
+              len(vertex_records[0]),
+              mode),
               len(mesh.vertices), 'source ->', len(vertex_records), 'output')
+        if write_tangents:
+            print('[export] bump geometry: stride %d, materials %s'
+                  % (len(vertex_records[0]), sorted(bump_mats)))
+    if write_tangents:
+        try:
+            mesh.free_tangents()
+        except Exception:
+            pass
     return {
         'mesh': mesh,
         'mesh_to_ply': mesh_to_ply,
         'parent_name': parent_name,
+        'reverse_winding': reverse_winding,
         'skip_indices': skip_indices,
         'records': vertex_records,
         'positions': record_positions,
         'tris_by_mat': tris_by_mat,
         'active_material_indices': active_material_indices,
         'skin_names': skin_names,
+        'bump_mats': sorted(bump_mats),
+        'stride': len(vertex_records[0]),
+        'uv_count': 2 if extra_uv is not None else 1,
     }
 
 
@@ -2553,12 +4238,8 @@ def _auto_split_mdl_content(arm_obj):
         mdl_path = GOH_DEFAULT_MDL
     if not mdl_path or not os.path.isfile(mdl_path):
         return None
-    with open(mdl_path, 'rb') as handle:
-        raw = handle.read()
-    try:
-        return raw.decode('gbk')
-    except UnicodeDecodeError:
-        return raw.decode('utf-8', errors='replace')
+    from .mdl_resources import read_resource_text
+    return read_resource_text(mdl_path)
 
 
 def _plan_game_auto_split_single_bone_legacy(
@@ -2793,6 +4474,12 @@ def _auto_split_material_role(material):
         return 'protected'
     preferred_unicode = ('马尾', '馬尾', '辫', '辮', '发饰', '髮飾',
                          '头饰', '頭飾')
+    from .close_fit import is_draw_last_material, layer_kind
+    kind = layer_kind(material)
+    if kind in ('inner_sheer', 'inner'):
+        return 'neutral'
+    if is_draw_last_material(material):
+        return 'preferred'
     if (any(keyword.casefold() in semantic
             for keyword in _AUTO_SPLIT_PREFERRED_KW)
             or any(keyword in semantic for keyword in preferred_unicode)):
@@ -2833,18 +4520,23 @@ def _make_game_export_part(export_data, assignment):
             tuple(local_index[index] for index in triangle)
             for triangle in triangles
         ]
-    active_indices = [index for index, triangles in enumerate(tris_by_mat)
-                      if triangles]
+    active_indices = _order_game_material_indices(
+        mesh, [index for index, triangles in enumerate(tris_by_mat)
+               if triangles])
     return {
         'mesh': mesh,
         'mesh_to_ply': export_data['mesh_to_ply'],
         'parent_name': export_data['parent_name'],
+        'reverse_winding': bool(export_data.get('reverse_winding', True)),
         'skip_indices': set(export_data.get('skip_indices', ())),
         'records': [source_records[index] for index in global_indices],
         'positions': [source_positions[index] for index in global_indices],
         'tris_by_mat': tris_by_mat,
         'active_material_indices': active_indices,
         'global_record_indices': global_indices,
+        'bump_mats': list(export_data.get('bump_mats') or ()),
+        'stride': export_data.get('stride', GAME_SKIN_STRIDE),
+        'uv_count': export_data.get('uv_count', 1),
     }
 
 
@@ -3033,13 +4725,15 @@ def _partition_game_export_data(export_data, limit=GAME_VERTEX_LIMIT):
 
 def _plan_game_auto_split(mesh_obj, arm_obj, skip_mats=None, log=False,
                           mdl_content=None, entity_name=None,
-                          record_limit=GAME_VERTEX_LIMIT):
+                          record_limit=GAME_VERTEX_LIMIT,
+                          toon_shader=False, bump_mats=None):
     """Plan lossless GOH multipart PLY output from finalized records."""
     record_limit = int(record_limit)
     if record_limit < 3 or record_limit > GAME_VERTEX_LIMIT:
         raise ValueError('Split record limit must be between 3 and 65535')
     export_data = _build_game_export_data(
-        mesh_obj, arm_obj, skip_mats=skip_mats, log=False)
+        mesh_obj, arm_obj, skip_mats=skip_mats, log=False,
+        bump_mats=bump_mats, toon_shader=toon_shader)
     total_records = len(export_data['records'])
     total_triangles = sum(
         len(export_data['tris_by_mat'][index])
@@ -3141,6 +4835,8 @@ def _build_game_rigid_export_data(mesh_obj, arm_obj, material_indices,
                                   bone_name, log=False):
     """Build exact 32-byte position/normal/UV records in one bone's space."""
     mesh = mesh_obj.data
+    from .sphere_uv import sphere_uv_layer, secondary_uv
+    extra_uv = sphere_uv_layer(mesh)
     mesh.update()
     mesh.calc_loop_triangles()
     selected = {int(index) for index in material_indices}
@@ -3206,6 +4902,9 @@ def _build_game_rigid_export_data(mesh_obj, arm_obj, material_indices,
             record = (position_bytes[vertex_index]
                       + pack_fff(normal.x, normal.y, normal.z)
                       + pack_ff(float(uv.x), 1.0 - float(uv.y)))
+            if extra_uv is not None:
+                second = secondary_uv(mesh, extra_uv, loop_index, tri.material_index)
+                record += pack_ff(float(second.x), 1.0 - float(second.y))
             output_index = lookup.get(record)
             if output_index is None:
                 output_index = len(records)
@@ -3227,6 +4926,7 @@ def _build_game_rigid_export_data(mesh_obj, arm_obj, material_indices,
         'mesh': mesh,
         'mesh_to_ply': mesh_to_ply,
         'bone_name': bone_name,
+        'uv_count': 2 if extra_uv is not None else 1,
         'reverse_winding': reverse_winding,
         'records': records,
         'positions': positions,
@@ -3245,7 +4945,8 @@ def _game_export_vertex_count(mesh_obj, arm_obj, skip_mats=None,
 
 def export_ply_game(filepath, mesh_obj, arm_obj, alpha_mats=None,
                     two_sided_mats=None, skip_mats=None,
-                    preserve_source_splits=False, prepared_data=None):
+                    preserve_source_splits=False, prepared_data=None,
+                    bump_mats=None):
     """导出游戏原生 per-vertex ply。
 
     alpha_mats: 可选 set, 材质名 → 需要 MESH_FLAG_ALPHA(0x0002)。
@@ -3263,9 +4964,17 @@ def export_ply_game(filepath, mesh_obj, arm_obj, alpha_mats=None,
     - none → 不带 (0x0C14)。
     """
     if prepared_data is None:
-        export_data = _build_game_export_data(
-            mesh_obj, arm_obj, skip_mats=skip_mats, log=True,
-            preserve_source_splits=preserve_source_splits)
+        from .export_orientation import inspect_orientation, messages, oriented_object
+        orientation = inspect_orientation(mesh_obj, mesh_obj.data)
+        for message in messages(orientation.rows(mesh_obj.name)):
+            print('[export]', message)
+        with oriented_object(mesh_obj, orientation) as current:
+            export_data = _build_game_export_data(
+                current, arm_obj, skip_mats=skip_mats, log=True,
+                preserve_source_splits=preserve_source_splits,
+                bump_mats=bump_mats)
+            # Only material slots remain live after the vertex/index build.
+            export_data['mesh'] = mesh_obj.data
     else:
         if skip_mats or preserve_source_splits:
             raise ValueError(
@@ -3279,6 +4988,16 @@ def export_ply_game(filepath, mesh_obj, arm_obj, alpha_mats=None,
     record_positions = export_data['positions']
     tris_by_mat = export_data['tris_by_mat']
     active_material_indices = export_data['active_material_indices']
+    reverse_winding = bool(export_data.get('reverse_winding', True))
+    if bump_mats is None:
+        bump_mats = set(export_data.get('bump_mats') or ())
+    else:
+        bump_mats = set(bump_mats)
+    stride = (len(export_records[0]) if export_records
+              else int(export_data.get('stride') or GAME_SKIN_STRIDE))
+    uv_count = int(export_data.get('uv_count', 1))
+    if bump_mats and stride != GAME_SKIN_BUMP_STRIDE + (uv_count - 1) * 8:
+        bump_mats = set()
     if skip_indices:
         skipped = [mesh.materials[i].name for i in sorted(skip_indices)]
         print('[export] skipped invisible materials:', skipped)
@@ -3339,7 +5058,7 @@ def export_ply_game(filepath, mesh_obj, arm_obj, alpha_mats=None,
         for mi in active_material_indices:
             mat_tris = tris_by_mat[mi]
             f.write(b'MESH')
-            f.write(pack_I(D3DFVF_XYZB2 | D3DFVF_NORMAL | D3DFVF_TEX1
+            f.write(pack_I(D3DFVF_XYZB2 | D3DFVF_NORMAL | (uv_count << 8)
                            | D3DFVF_LASTBETA_UBYTE4))
             f.write(pack_I(tri_start))
             f.write(pack_I(len(mat_tris)))
@@ -3355,6 +5074,8 @@ def export_ply_game(filepath, mesh_obj, arm_obj, alpha_mats=None,
                 needs_alpha = _material_needs_alpha_flag(mat_name)
             if needs_alpha:
                 mesh_flags |= MESH_FLAG_ALPHA
+            if bump_mats and mat_name in bump_mats:
+                mesh_flags |= MESH_FLAG_BUMP
             f.write(pack_I(mesh_flags))
             mtl_name_bytes = material_name_bytes[mi]
             f.write(pack_B(len(mtl_name_bytes)))
@@ -3371,9 +5092,13 @@ def export_ply_game(filepath, mesh_obj, arm_obj, alpha_mats=None,
 
         f.write(b'VERT')
         f.write(pack_I(len(export_records)))
-        f.write(pack_H(40))
+        f.write(pack_H(stride))
         f.write(b'\x07\x00')
         for record in export_records:
+            if len(record) != stride:
+                raise RuntimeError(
+                    'PLY record length %d does not match stride %d'
+                    % (len(record), stride))
             f.write(record)
 
         f.write(b'INDX')
@@ -3381,19 +5106,26 @@ def export_ply_game(filepath, mesh_obj, arm_obj, alpha_mats=None,
                            for mi in active_material_indices) * 3))
         for mi in active_material_indices:
             for tri in tris_by_mat[mi]:
-                f.write(pack_HHH(tri[0], tri[2], tri[1]))
+                if reverse_winding:
+                    f.write(pack_HHH(tri[0], tri[2], tri[1]))
+                else:
+                    f.write(pack_HHH(tri[0], tri[1], tri[2]))
 
     written_materials = [mesh.materials[mi].name
                          for mi in active_material_indices]
     written_triangles = sum(len(tris_by_mat[mi])
                             for mi in active_material_indices)
-    return {'materials': written_materials,
+    from .sphere_uv import record_export
+    record_export(filepath, mesh, uv_count == 2)
+    return {'uv_count': uv_count, 'materials': written_materials,
             'triangles': written_triangles,
             'vertices': len(export_records),
             'indices': written_triangles * 3,
             'skin_names': [name.decode('ascii') for name in skin_name_bytes],
             'record_sha256': hashlib.sha256(
-                b''.join(export_records)).hexdigest()}
+                b''.join(export_records)).hexdigest(),
+            'bump_mats': sorted(bump_mats),
+            'stride': int(stride)}
 
 
 def export_ply_game_rigid(filepath, mesh_obj, arm_obj, material_indices,
@@ -3443,7 +5175,7 @@ def export_ply_game_rigid(filepath, mesh_obj, arm_obj, material_indices,
             triangles = tris_by_mat[material_index]
             material_name = mesh.materials[material_index].name
             handle.write(b'MESH')
-            handle.write(pack_I(D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1))
+            handle.write(pack_I(D3DFVF_XYZ | D3DFVF_NORMAL | (int(export_data.get("uv_count",1)) << 8)))
             handle.write(pack_I(triangle_start))
             handle.write(pack_I(len(triangles)))
             triangle_start += len(triangles)
@@ -3462,7 +5194,7 @@ def export_ply_game_rigid(filepath, mesh_obj, arm_obj, material_indices,
 
         handle.write(b'VERT')
         handle.write(pack_I(len(records)))
-        handle.write(pack_H(32))
+        handle.write(pack_H(len(records[0])))
         handle.write(b'\x07\x00')
         for record in records:
             handle.write(record)
@@ -3483,7 +5215,10 @@ def export_ply_game_rigid(filepath, mesh_obj, arm_obj, material_indices,
                          for index in active_material_indices]
     written_triangles = sum(len(tris_by_mat[index])
                             for index in active_material_indices)
+    from .sphere_uv import record_export
+    record_export(filepath, mesh, export_data.get('uv_count', 1) == 2)
     return {
+        'uv_count': export_data.get('uv_count', 1),
         'materials': written_materials,
         'triangles': written_triangles,
         'vertices': len(records),
@@ -3571,7 +5306,11 @@ def _validate_exported_ply_contract(filepath, out_sub, hidden_mats,
             'Exported PLY has no valid VERT block')
     vert_count = struct.unpack_from('<I', data, vert_pos + 4)[0]
     stride = struct.unpack_from('<H', data, vert_pos + 8)[0]
-    require(stride == 40 and data[vert_pos + 10:vert_pos + 12] == b'\x07\x00',
+    bump_mats = set(expected_written.get('bump_mats') or ())
+    expect_stride = ((GAME_SKIN_BUMP_STRIDE if bump_mats else GAME_SKIN_STRIDE)
+                     + (int(expected_written.get('uv_count', 1)) - 1) * 8)
+    require(stride == expect_stride
+            and data[vert_pos + 10:vert_pos + 12] == b'\x07\x00',
             'Exported PLY has an unexpected VERT layout')
     index_pos = vert_pos + 12 + vert_count * stride
     if index_pos + 8 > len(data) or data[index_pos:index_pos + 4] != b'INDX':
@@ -3603,7 +5342,7 @@ def _validate_exported_ply_contract(filepath, out_sub, hidden_mats,
             % (parsed_materials, expected_materials))
 
     expected_start = 0
-    expected_fvf = (D3DFVF_XYZB2 | D3DFVF_NORMAL | D3DFVF_TEX1
+    expected_fvf = (D3DFVF_XYZB2 | D3DFVF_NORMAL | (int(expected_written.get("uv_count", 1)) << 8)
                     | D3DFVF_LASTBETA_UBYTE4)
     expected_base = (MESH_FLAG_LIGHT | MESH_FLAG_SKINNED
                      | MESH_FLAG_MATERIAL | MESH_FLAG_SUBSKIN)
@@ -3627,11 +5366,26 @@ def _validate_exported_ply_contract(filepath, out_sub, hidden_mats,
         if not os.path.isfile(mtl_path):
             raise RuntimeError(
                 'Exported PLY references a missing local MTL: ' + mtl_path)
+        with open(mtl_path, 'r', encoding='utf-8') as handle:
+            mtl_text = handle.read()
+        header = re.search(r'\{material\s+([^\s{}]+)', mtl_text, re.IGNORECASE)
+        shader = header.group(1).casefold() if header else ''
+        if name in bump_mats:
+            if shader != 'bump' or not re.search(r'\{bump\s+"', mtl_text,
+                                                 re.IGNORECASE):
+                raise RuntimeError(
+                    'Bump material %s did not export {material bump}: %s'
+                    % (name, mtl_path))
+        elif shader == 'bump':
+            raise RuntimeError(
+                'Simple material %s exported as bump: %s' % (name, mtl_path))
         expected_flags = expected_base
         if name in alpha_mats:
             expected_flags |= MESH_FLAG_ALPHA
         if name in two_sided_mats:
             expected_flags |= MESH_FLAG_TWO_SIDED
+        if name in bump_mats:
+            expected_flags |= MESH_FLAG_BUMP
         if row['flags'] != expected_flags:
             raise RuntimeError(
                 'Exported PLY flags mismatch for %s: 0x%04X != 0x%04X'
@@ -3719,7 +5473,7 @@ def _validate_exported_rigid_ply_contract(
             'Rigid split PLY has no valid VERT block')
     vertex_count = struct.unpack_from('<I', data, position + 4)[0]
     stride = struct.unpack_from('<H', data, position + 8)[0]
-    require(stride == 32 and data[position + 10:position + 12] == b'\x07\x00',
+    require(stride == 32 + (int(expected_written.get('uv_count', 1)) - 1) * 8 and data[position + 10:position + 12] == b'\x07\x00',
             'Rigid split PLY has an unexpected VERT layout')
     index_position = position + 12 + vertex_count * stride
     require(index_position + 8 <= len(data)
@@ -3735,7 +5489,7 @@ def _validate_exported_rigid_ply_contract(
     require([row['name'] for row in rows]
             == list(expected_written.get('materials', ())),
             'Rigid split PLY material order differs from writer result')
-    expected_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1
+    expected_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | (int(expected_written.get("uv_count",1)) << 8)
     expected_start = 0
     for row in rows:
         require(row['fvf'] == expected_fvf,
@@ -3776,6 +5530,23 @@ def _validate_exported_rigid_ply_contract(
 # ═══════════════════════════════════════════════════════════════
 def _wpos(a, n):
     return a.matrix_world @ a.pose.bones[n].head
+
+
+def _rest_wpos(a, n):
+    """Return a bone head in world space from the armature rest skeleton.
+
+    The source PMX armature is deliberately read through ``pose.bones`` while
+    alignment is in progress, because its pose is the thing being solved.  The
+    generated GOH armature is the immutable reference, though: its target
+    joints must come from ``data.bones[].head_local`` so earlier source-side
+    pose operations can never move the target landmarks we solve against.
+    """
+    return a.matrix_world @ a.data.bones[n].head_local
+
+
+def _rest_wtail(a, n):
+    """Return a bone tail in world space from the armature rest skeleton."""
+    return a.matrix_world @ a.data.bones[n].tail_local
 
 
 def _mid(a, names):
@@ -3824,7 +5595,7 @@ def align_rigid(src, tgt, mesh, root_empty, mirrored, ground_z=GROUND_Z):
     import numpy as np
 
     def wp(arm, n):
-        return arm.matrix_world @ arm.pose.bones[n].head
+        return _rest_wpos(arm, n) if arm is tgt else _wpos(arm, n)
 
     src_names = ['Leg_L', 'Leg_R', 'Knee_L', 'Knee_R', 'Ankle_L', 'Ankle_R',
                  'Shoulder_L', 'Shoulder_R', 'Neck', 'Head',
@@ -3971,8 +5742,100 @@ def detect_arm_pose(src):
     return 'relax', angle
 
 
+def _canonical_tpose_lateral(src):
+    """World horizontal axis pointing from the left shoulder to the right one.
+
+    Used as the canonical T-pose arm direction so both arms end up pointing
+    straight out to the side instead of keeping whatever forward/backward
+    slant the source A-pose happened to have.
+    """
+    for a, b in (('Shoulder_L', 'Shoulder_R'),
+                 ('ShoulderC_L', 'ShoulderC_R'),
+                 ('ShoulderP_L', 'ShoulderP_R'),
+                 ('Arm_L', 'Arm_R')):
+        if a in src.pose.bones and b in src.pose.bones:
+            pa = src.matrix_world @ src.pose.bones[a].matrix.translation
+            pb = src.matrix_world @ src.pose.bones[b].matrix.translation
+            v = pb - pa
+            v.z = 0.0
+            if v.length > 1e-6:
+                return v.normalized()
+    return None
+
+
+def _canonical_tpose_roll(src, lateral):
+    """Spin both upper arms about their own axes into the canonical T-pose roll.
+
+    Making the shoulder->wrist vector horizontal is not enough: the minimal
+    rotation used for that leaves each arm's *axial roll* (hence the elbow
+    bend plane and the shoulder->upper-arm junction) at whatever the source
+    A-pose happened to be, and it differs per side because a minimal rotation
+    from two slightly different start directions lands on two different rolls.
+    KK sources never take this path (they are already T-pose), so the
+    downstream align_arms() roll iteration -- tuned on KK T-pose input --
+    receives a differently rolled arm.  That is the standard-MMD-only source
+    of "upper arm does not meet the shoulder" and the twist at the junction.
+
+    Canonical T-pose roll = the elbow sits in the horizontal plane through the
+    shoulder->wrist line, and it does so on the same world side for both arms
+    (both elbows break the same way, as in any real T-pose).
+    """
+    up = Vector((0.0, 0.0, 1.0))
+
+    def wpos(n):
+        return src.matrix_world @ src.pose.bones[n].matrix.translation
+
+    rows = []
+    for side, arm_n, elb_n, wst_n in (('L', 'Arm_L', 'Elbow_L', 'Wrist_L'),
+                                      ('R', 'Arm_R', 'Elbow_R', 'Wrist_R')):
+        if not all(n in src.pose.bones for n in (arm_n, elb_n, wst_n)):
+            continue
+        sh = wpos(arm_n)
+        el = wpos(elb_n)
+        wr = wpos(wst_n)
+        axis = wr - sh
+        if axis.length < 1e-6:
+            continue
+        axis.normalize()
+        rel = el - sh
+        perp = rel - axis * rel.dot(axis)
+        if perp.length < 1e-4:
+            continue          # elbow essentially straight: no roll to define
+        e1 = up - axis * up.dot(axis)
+        if e1.length < 1e-6:
+            continue
+        e1.normalize()
+        e2 = axis.cross(e1)
+        rows.append({'side': side, 'bone': arm_n, 'pivot': sh, 'axis': axis,
+                     'a': perp.dot(e1), 'b': perp.dot(e2), 'e2': e2,
+                     'perp': perp.length})
+    if len(rows) < 2:
+        return 0
+    # One shared world direction for both elbows; the first side defines it.
+    want = rows[0]['e2'].copy()
+    moved = 0
+    for row in rows:
+        theta = math.atan2(row['a'], row['b'])
+        if row['e2'].dot(want) < 0.0:
+            theta += math.pi
+        deg = math.degrees(theta)
+        while deg > 180.0:
+            deg -= 360.0
+        while deg < -180.0:
+            deg += 360.0
+        print('[arm-tpose-roll] %s: bend out-of-plane %.3f (perp %.3f) -> '
+              'roll %+.2f deg' % (row['side'], row['a'], row['perp'], deg))
+        if abs(deg) < 0.25:
+            continue
+        _set_world_rot(src, row['bone'], row['pivot'], row['axis'], deg)
+        bpy.context.view_layer.update()
+        moved += 1
+    return moved
+
+
+@_preserve_pose_context
 def lift_arms_to_tpose(src):
-    """把 A-pose / 垂手源手臂绕肩关节旋转到水平 T-pose (帧0 归一化)。
+    """把 A-pose / 垂手源手臂绕肩关节旋转到真正的 T-pose (帧0 归一化)。
 
     标准 MMD 帧0 常为 A-pose/垂手; align_arms 的配对/迭代按 KK T-pose 调优,
     非 T-pose 起始会让腕落点错误 (实测标准 MMD 源: 手陷进身体)。
@@ -3980,9 +5843,20 @@ def lift_arms_to_tpose(src):
     得到近 T-pose 输入, 再复用成熟 align_arms 路径 —— 其他步骤
     (casting/绑定/导出) 全部不变。
     只转肩骨 (Arm_L/R), 肘部残余弯曲交给 align_arms 的 roll 迭代修正。
+
+    2026-09-20 修正（标准分支上臂麻花 / 上臂对不上肩膀）:
+    旧实现只把 shoulder->wrist 压到水平, 水平方向沿用源 A-pose 自己的投影。
+    于是 (a) 手臂常常不是真的侧向展开, 而是带着源姿势的前/后偏角;
+        (b) 最小旋转没有约束绕臂轴的滚转, 左右各滚各的。
+    两者叠加后 align_arms 拿到的是一个"假 T-pose", 它按 KK 真 T-pose 调的
+    roll 迭代在错误输入上收敛 → 肩/上臂接合区被拧成麻花且左右不对称。
+    现在改成: 水平方向取骨架的肩线左右轴 (真侧向), 再把滚转归一到
+    "肘落在肩-腕连线的水平面内、左右同向" 这一规范 T-pose 姿态。
     """
     bpy.context.view_layer.objects.active = src
     bpy.ops.object.mode_set(mode='POSE')
+    lateral = (_canonical_tpose_lateral(src)
+               if STANDARD_MMD_TPOSE_CANONICAL else None)
     for side, arm_n, wrist_n, sx in (('L', 'Arm_L', 'Wrist_L', 1.0),
                                      ('R', 'Arm_R', 'Wrist_R', -1.0)):
         if arm_n not in src.pose.bones or wrist_n not in src.pose.bones:
@@ -3991,13 +5865,18 @@ def lift_arms_to_tpose(src):
         wv = (src.matrix_world @ src.pose.bones[wrist_n].matrix.translation) - pivot
         if wv.length < 1e-6:
             continue
-        # 目标: 水平且保持长度; 水平方向优先沿用当前投影, 投影太弱(垂手)则强制侧向
-        proj = wv.copy()
-        proj.z = 0.0
-        if proj.length < wv.length * 0.2:
-            proj = Vector((sx * wv.length, 0.0, 0.0))
+        if lateral is not None:
+            # 真 T-pose: 手臂指向骨架肩线的正侧向 (左臂 -lat, 右臂 +lat)。
+            proj = lateral.copy() * (-sx * wv.length)
         else:
-            proj = proj.normalized() * wv.length
+            # 目标: 水平且保持长度; 水平方向优先沿用当前投影,
+            # 投影太弱(垂手)则强制侧向
+            proj = wv.copy()
+            proj.z = 0.0
+            if proj.length < wv.length * 0.2:
+                proj = Vector((sx * wv.length, 0.0, 0.0))
+            else:
+                proj = proj.normalized() * wv.length
         target = proj
         n = wv.cross(target)
         if n.length < 1e-6:
@@ -4009,6 +5888,11 @@ def lift_arms_to_tpose(src):
             continue
         _set_world_rot(src, arm_n, pivot, n, ang)
         bpy.context.view_layer.update()
+    if lateral is not None and STANDARD_MMD_TPOSE_CANONICAL:
+        try:
+            _canonical_tpose_roll(src, lateral)
+        except Exception as e:
+            print('[arm-tpose-roll] skip:', e)
     bpy.ops.object.mode_set(mode='OBJECT')
 
 
@@ -4074,7 +5958,10 @@ def goh_normalize_head(src, tgt):
     返回 (ratio_offset, head_scale) 或 None。
     """
     def ww(a, n):
-        return (a.matrix_world @ a.pose.bones[n].matrix).translation
+        # The source is actively posed; the generated target is a rest-space
+        # landmark skeleton and must remain immutable throughout this solve.
+        return _rest_wpos(a, n) if a is tgt else (
+            a.matrix_world @ a.pose.bones[n].matrix).translation
     need = ('Eye_L', 'Eye_R', 'Neck', 'Head', 'Ankle_L', 'Ankle_R')
     for n in need:
         if n not in src.pose.bones:
@@ -4146,6 +6033,7 @@ def goh_normalize_head(src, tgt):
     return ratio, ratio * 0.925
 
 
+@_preserve_pose_context
 def goh_align_fingers(src, tgt, source_mode=None):
     """GOH 版 (2026-08-18 v3): 手指姿态 = GFA AutoRotateFinger 逐字移植。
 
@@ -4167,8 +6055,26 @@ def goh_align_fingers(src, tgt, source_mode=None):
     Blender 同样用世界 -Z (手心向下时手指向掌心卷 = 向 -Z 弯)。
     不改骨骼长度/平移 (只旋转), 在 goh_roll_hands 之后、freeze 之前调用。
     """
-    source_mode = source_mode or detect_source_mode(tgt=tgt, src=src)
+    from . import goh_hand_profile as hand_profile
+    operation_scene = _scene_for_objects(src, tgt)
+    profile = _goh_hand_profile(operation_scene)
+    scene_objects = (operation_scene.objects
+                     if operation_scene is not None else ())
+    hand_profile.stamp_source_meshes(src, scene_objects, profile)
+    if profile != hand_profile.LEGACY:
+        if profile == hand_profile.BALANCED:
+            hand_profile.prepare_grip_reference(src, scene_objects)
+            report = hand_profile.grip_source_fingers(src)
+            src['gem2_goh_hand_pose_report'] = json.dumps(report, sort_keys=True)
+            print('[hand-profile] anatomical grip:', report)
+        if profile == hand_profile.ANATOMICAL:
+            report = hand_profile.curl_source_fingers(src)
+            src['gem2_goh_hand_pose_report'] = json.dumps(report, sort_keys=True)
+            print('[hand-profile] anatomical curl:', report)
+        print('[hand-profile] source finger profile:', profile)
+        return
 
+    source_mode = source_mode or detect_source_mode(tgt=tgt, src=src)
     def ww(a, n):
         return (a.matrix_world @ a.pose.bones[n].matrix).translation
 
@@ -4313,12 +6219,12 @@ def goh_align_fingers(src, tgt, source_mode=None):
         for finger in ('IndexFinger', 'MiddleFinger', 'RingFinger',
                        'LittleFinger'):
             chain = _finger_bones(src, finger, side)
-            if source_mode == 'kk' or _goh_finger_curl():
+            if source_mode == 'kk' or _goh_finger_curl(operation_scene):
                 auto_rotate_finger(chain, curl_target, GOH_FINGER_ROT,
                                    last_ratio=0.5)
         # 拇指 20° 在 GFA 原文中属于 GF2-only。KK/KKS 保留自身拇指
         # 基准姿态，避免拇指根部被固定角度卷进掌心。
-        if source_mode != 'kk' and _goh_finger_curl():
+        if source_mode != 'kk' and _goh_finger_curl(operation_scene):
             tchain = _finger_bones(src, 'Thumb', side)
             auto_rotate_finger(tchain, curl_target, 20.0, last_ratio=0.5)
 
@@ -4367,6 +6273,7 @@ def goh_shoulder_fix(src):
             bpy.context.view_layer.update()
 
 
+@_preserve_pose_context
 def goh_gfa_bone_align(src, tgt, mesh=None, source_mode=None):
     """GOH v13 (2026-08-19): GFA Step2 参考版 L503-764 【主流程全文移植】。
 
@@ -4377,8 +6284,8 @@ def goh_gfa_bone_align(src, tgt, mesh=None, source_mode=None):
     v12.4 只实现了其中三段 (逐骨 Z 重排 / Shoulder Final / Neck+Head),
     本次补齐全部:
       a) OverallScale 用 Hand1 目标肩 (GFA L518/L534, 已改在 align_rigid);
-      b) 上身缩放 L586-602 (UpperBodyHeightScale 根等比 + WidthExtra
-         PerStep 分步, UpperBody/UpperBody2 世界 Y ×PerStep^0.5);
+      b) 上身缩放 L586-602 (标准 PMX 只保留躯干高度比例；肩宽由目标肩点
+         与冻结肩部几何单独处理，不再把 WidthExtra 传进 root/躯干);
       c) Alignment Y L610-617 (ShoulderP/ShoulderC 均分偏移);
       d) Alignment X L634-639 (根平移 ×0.75, 肩+颈 x 差);
       e) BodyDirectionDiff 整体旋转 L539-547 + 腿上骨反向补偿 L550-551
@@ -4403,6 +6310,12 @@ def goh_gfa_bone_align(src, tgt, mesh=None, source_mode=None):
 
     返回 moved 计数 (兼容调用处)。
     """
+    # Resolve settings from the scene that owns the operation objects.  This
+    # routine is also called by background/transactional paths where the
+    # active Blender scene may be unrelated (or may have been restored), so
+    # relying on an implicit ``bpy.context.scene`` here makes the alignment
+    # nondeterministic.  The value is used below for the IK width controls.
+    operation_scene = _scene_for_objects(src, tgt, mesh)
     source_mode = source_mode or detect_source_mode(tgt=tgt, src=src)
     kk_mode = source_mode == 'kk'
     print('[gfa] source branch:', source_mode)
@@ -4418,7 +6331,10 @@ def goh_gfa_bone_align(src, tgt, mesh=None, source_mode=None):
     except Exception:
         pass
     def ww(a, n):
-        return (a.matrix_world @ a.pose.bones[n].matrix).translation
+        # Source points are live pose joints; target points are immutable rest
+        # landmarks used as the solve reference.
+        return _rest_wpos(a, n) if a is tgt else (
+            a.matrix_world @ a.pose.bones[n].matrix).translation
     def has(a, n):
         # 可选 D 链缺失时调用方会传 None；Blender 集合的 contains
         # 对 None/嵌套元组会直接抛 TypeError，统一在探测层短路。
@@ -4714,38 +6630,46 @@ def goh_gfa_bone_align(src, tgt, mesh=None, source_mode=None):
         moved += align_rot_plane_seq(s_pair, t_pair, ['YZ', 'XZ'])
     bpy.context.view_layer.update()
 
-    # ============ 2) BodyDirectionDiff 整体旋转 L539-547 ============
-    # 源 (脚踝 → 肩+颈) vs 目标 (foot3 → hand1+源颈) 在 XZ 面方向差.
-    # 注: GFA 原文 TargetNodeListEnd 混用源 Neck (L544), 照抄.
-    body_diff = dir_diff(
-        [B_ANK_L, B_ANK_R], [B_ARM_L, B_ARM_R, B_NCK, B_NCK],
-        [T_F3L, T_F3R], [T_HD1L, T_HD1R, B_NCK, B_NCK], 'XZ')
-    if abs(body_diff) > 0.05:   # <0.05° 视为已对齐 (rigid 已绕 Z 转)
-        moved += rot_plane(root_bone, body_diff, 'XZ')
-        # L550-551: 上腿反向补偿 (含 D 链, 保持腿接地方向)
-        for bn in (B_LEG_L, B_LEG_R, B_LEGD_L, B_LEGD_R):
-            moved += rot_plane(bn, -body_diff, 'XZ')
-        print('[gfa] BodyDirectionDiff=%.2f° (整体绕Y旋转 + 上腿反向)' % body_diff)
+    if source_mode == 'mmd':
+        # Standard PMX can have independent ControlNode/ParentNode roots.
+        # The legacy first-root rotation may affect only controls, while its
+        # inverse rotations still bend the real legs/chest/neck. Shoulder-width
+        # alignment must not re-pose the source standing pitch.
+        src['mowas2_standard_source_pitch_preserved'] = True
+        print('[gfa-mmd] preserve source standing pitch; skip GF2 root/chest pitch redistribution')
     else:
-        print('[gfa] BodyDirectionDiff=%.2f° (<0.05°, rigid 已转, 跳过)'
-              % body_diff)
-    bpy.context.view_layer.update()
+        # ============ 2) BodyDirectionDiff 整体旋转 L539-547 ============
+        # 源 (脚踝 → 肩+颈) vs 目标 (foot3 → hand1+源颈) 在 XZ 面方向差.
+        # 注: GFA 原文 TargetNodeListEnd 混用源 Neck (L544), 照抄.
+        body_diff = dir_diff(
+            [B_ANK_L, B_ANK_R], [B_ARM_L, B_ARM_R, B_NCK, B_NCK],
+            [T_F3L, T_F3R], [T_HD1L, T_HD1R, B_NCK, B_NCK], 'XZ')
+        if abs(body_diff) > 0.05:   # <0.05° 视为已对齐 (rigid 已绕 Z 转)
+            moved += rot_plane(root_bone, body_diff, 'XZ')
+            # L550-551: 上腿反向补偿 (含 D 链, 保持腿接地方向)
+            for bn in (B_LEG_L, B_LEG_R, B_LEGD_L, B_LEGD_R):
+                moved += rot_plane(bn, -body_diff, 'XZ')
+            print('[gfa] BodyDirectionDiff=%.2f° (整体绕Y旋转 + 上腿反向)' % body_diff)
+        else:
+            print('[gfa] BodyDirectionDiff=%.2f° (<0.05°, rigid 已转, 跳过)'
+                  % body_diff)
+        bpy.context.view_layer.update()
 
-    # ============ 3) 上身旋转分配 L569-584 ============
-    # UB2BodyDirectionDiff = (UpperBody2→ShoulderP) vs (腿→UpperBody2) 在 XZ
-    # 面差, ×0.5; UpperBody2 +d, Root -d/2, ShoulderP+Neck -d/2, 上腿 +d/2
-    ub2_diff = dir_diff(
-        [B_UB2], [B_SHL, B_SHR], [B_LEG_L, B_LEG_R], [B_UB2], 'XZ')
-    ub2_diff *= 0.5
-    moved += rot_plane(B_UB2, ub2_diff, 'XZ')
-    moved += rot_plane(root_bone, -ub2_diff / 2, 'XZ')
-    for bn in (B_SHL, B_SHR, B_NCK):
-        if has(src, bn):
-            moved += rot_plane(bn, -ub2_diff / 2, 'XZ')
-    # GFA L583-584 原文含 D 链上腿
-    for bn in (B_LEG_L, B_LEG_R, B_LEGD_L, B_LEGD_R):
-        moved += rot_plane(bn, ub2_diff / 2, 'XZ')
-    bpy.context.view_layer.update()
+        # ============ 3) 上身旋转分配 L569-584 ============
+        # UB2BodyDirectionDiff = (UpperBody2→ShoulderP) vs (腿→UpperBody2) 在 XZ
+        # 面差, ×0.5; UpperBody2 +d, Root -d/2, ShoulderP+Neck -d/2, 上腿 +d/2
+        ub2_diff = dir_diff(
+            [B_UB2], [B_SHL, B_SHR], [B_LEG_L, B_LEG_R], [B_UB2], 'XZ')
+        ub2_diff *= 0.5
+        moved += rot_plane(B_UB2, ub2_diff, 'XZ')
+        moved += rot_plane(root_bone, -ub2_diff / 2, 'XZ')
+        for bn in (B_SHL, B_SHR, B_NCK):
+            if has(src, bn):
+                moved += rot_plane(bn, -ub2_diff / 2, 'XZ')
+        # GFA L583-584 原文含 D 链上腿
+        for bn in (B_LEG_L, B_LEG_R, B_LEGD_L, B_LEGD_R):
+            moved += rot_plane(bn, ub2_diff / 2, 'XZ')
+        bpy.context.view_layer.update()
 
     # ============ 4) 上身缩放 L586-602 (b 项) ============
     # 原 GFA 将这一段按 GF2 源比例硬编码执行。KK/KKS 的肩宽、胸廓和
@@ -4772,25 +6696,34 @@ def goh_gfa_bone_align(src, tgt, mesh=None, source_mode=None):
               % (h_scale, w_scale, width_extra, gfa_ik_base))
     else:
         per_step = gfa_per_step
-        s_all = h_scale * per_step
+        # Standard PMX has a real four-stage shoulder chain.  Feeding
+        # WidthExtra into the root and UpperBody made shoulder width, torso
+        # bulk and the lower body share one scale.  The later source-shoulder
+        # restore and target shoulder pass already solve the lateral span, so
+        # keep this pose-level pass responsible for height only.  This also
+        # avoids the non-uniform UpperBody scale being normalized away by
+        # align_arms_auto and then partially leaking into the chest.
+        s_all = h_scale
         anchor = mean_pos(src, [B_LEG_L, B_LEG_R])
         if root_bone and has(src, root_bone):
             moved += scale_bone(root_bone, s_all, s_all, s_all, pivot=anchor)
         elif B_UB and has(src, B_UB):
             moved += scale_bone(B_UB, s_all, s_all, s_all, pivot=anchor)
-        for bn in (B_UB, B_UB2):
-            if bn and has(src, bn):
-                moved += scale_bone(bn, 1.0, gfa_ik_base, 1.0)
-        print('[gfa] 上身缩放: H=%.3f W=%.3f Extra=%.3f PerStep=%.3f'
-              % (h_scale, w_scale, width_extra, per_step))
+        src['mowas2_standard_mmd_torso_scale'] = float(h_scale)
+        src['mowas2_standard_mmd_shoulder_width_scale'] = float(per_step)
+        src['mowas2_standard_mmd_scale_policy'] = STANDARD_MMD_SHOULDER_SCALE_POLICY
+        print('[gfa] 标准PMX上身高度缩放: H=%.3f; 肩宽补偿 %.3f 延后到肩点/冻结几何'
+              % (h_scale, per_step))
 
     # 面板 ik_updown 宽度不再写入骨骼非等比 scale：align_arms_auto 会为
     # 保持手腕 roll 正常而把整条上身链 scale 等比化，旧倍率因而会变成整体
     # 放大而不是横向加宽。v133 在 freeze 后按最终 ik_updown 映射权重只改
     # 横向坐标，这里仅记录意图；GFA 自动基准仍由上面的原生步骤负责。
-    user_factor = _goh_ik_updown_multiplier()
-    src['goh_ik_updown_scale_factor'] = float(gfa_ik_base)
-    src['mowas2_ik_updown_enabled'] = bool(_goh_ik_updown_enabled())
+    user_factor = _goh_ik_updown_multiplier(operation_scene)
+    src['goh_ik_updown_scale_factor'] = float(
+        1.0 if source_mode == 'mmd' else gfa_ik_base)
+    src['mowas2_ik_updown_enabled'] = bool(
+        _goh_ik_updown_enabled(operation_scene))
     src['mowas2_ik_updown_multiplier'] = float(user_factor)
     print('[gfa] ik_updown 横向倍率 %.3f 延后到冻结网格应用 '
           '(GFA基准 %.3f)' % (user_factor, gfa_ik_base))
@@ -5007,9 +6940,41 @@ def goh_gfa_bone_align(src, tgt, mesh=None, source_mode=None):
     bpy.context.view_layer.update()
 
     # ============ 16) Normalize Hand Scale L763-764 ============
-    # Wrist_L/R 跨骨几何平均归一 (GFA NormalizeScaleBreakLinkEvenScale)
+    # Wrist_L/R 各自几何平均归一 (GFA NormalizeScaleBreakLinkEvenScale)。
+    # 旧实现把左右六个 scale 分量合成一个共同平均值，会把源模型有意的
+    # 左右差异抹掉；两侧应分别断开缩放链接。
     wl, wr = 'Wrist_L', 'Wrist_R'
-    if has(src, wl) and has(src, wr):
+    wrist_scale_details = {}
+    if source_mode == 'mmd':
+        for bn in (wl, wr):
+            if not has(src, bn):
+                continue
+            pb = src.pose.bones[bn]
+            sc = list(pb.scale)
+            if not all(abs(x) > 1e-9 and math.isfinite(x) for x in sc):
+                wrist_scale_details[bn] = {'skipped': 'degenerate scale'}
+                continue
+            mult = sc[0] * sc[1] * sc[2]
+            g = abs(mult) ** (1.0 / 3.0)
+            ns = Vector((math.copysign(g, pb.scale.x),
+                         math.copysign(g, pb.scale.y),
+                         math.copysign(g, pb.scale.z)))
+            changed = (ns - pb.scale).length > 1e-7
+            if changed:
+                pb.scale = ns
+                moved += 1
+            wrist_scale_details[bn] = {
+                'before': [float(value) for value in sc],
+                'after': [float(value) for value in ns],
+                'geometric_mean': float(g),
+                'changed': bool(changed),
+            }
+        src['mowas2_wrist_scale_version'] = STANDARD_MMD_WRIST_SCALE_VERSION
+        src['mowas2_wrist_scale_policy'] = 'independent_per_side'
+        src['mowas2_wrist_scale_details'] = json.dumps(
+            wrist_scale_details, sort_keys=True)
+    elif has(src, wl) and has(src, wr):
+        # Keep the established KK/KKS path unchanged.
         sc = (list(src.pose.bones[wl].scale)
               + list(src.pose.bones[wr].scale))
         if all(abs(x) > 1e-9 for x in sc):
@@ -5033,11 +6998,19 @@ def goh_gfa_bone_align(src, tgt, mesh=None, source_mode=None):
     try:
         if src.get('mowas2_leg_lateral_base'):
             del src['mowas2_leg_lateral_base']
-        lateral = goh_align_leg_lateral(src, tgt)
-        if lateral.get('changed'):
-            print('[gfa] leg lateral hip %.3f thigh %.3f: %s'
-                  % (lateral.get('hip', 1.0), lateral.get('thigh', 1.0),
-                     lateral.get('moved')))
+        if source_mode == 'mmd':
+            # Standard MMD is narrowed by the final pivot-convergence pass.
+            # Applying the legacy pose-level 1.06/1.04 spread first would
+            # double-count the same lateral correction and leave the hips and
+            # knees visibly splayed.  The panel factors remain available to
+            # the reversible frozen-mesh geometry pass.
+            print('[gfa] standard MMD: skip legacy leg lateral pose spread')
+        else:
+            lateral = goh_align_leg_lateral(src, tgt)
+            if lateral.get('changed'):
+                print('[gfa] leg lateral hip %.3f thigh %.3f: %s'
+                      % (lateral.get('hip', 1.0), lateral.get('thigh', 1.0),
+                         lateral.get('moved')))
     except Exception as exc:
         print('[gfa] leg lateral skip:', exc)
     return moved
@@ -5052,8 +7025,9 @@ def goh_align_leg_lateral(src, tgt):
     """
     if src is None or tgt is None or src.type != 'ARMATURE':
         return {'changed': 0, 'reason': 'missing armatures'}
-    hip_f = _goh_foot1_spacing()
-    thigh_f = _goh_thigh_width()
+    operation_scene = _scene_for_objects(src, tgt)
+    hip_f = _goh_foot1_spacing(operation_scene)
+    thigh_f = _goh_thigh_width(operation_scene)
     pairs = (
         ('Leg_L', 'Knee_L', 'Ankle_L'),
         ('Leg_R', 'Knee_R', 'Ankle_R'),
@@ -5104,13 +7078,13 @@ def goh_align_leg_lateral(src, tgt):
     count = 0
     for name in ('foot1l', 'foot1r'):
         if name in tgt.pose.bones:
-            center_y += (tgt.matrix_world @ tgt.pose.bones[name].head).y
+            center_y += _rest_wpos(tgt, name).y
             count += 1
     if count:
         center_y /= float(count)
 
     def tgt_head(name):
-        return tgt.matrix_world @ tgt.pose.bones[name].head
+        return _rest_wpos(tgt, name)
 
     targets = {
         'Leg_L': 'foot1l', 'Leg_R': 'foot1r',
@@ -5148,213 +7122,259 @@ def goh_align_leg_lateral(src, tgt):
     return {'changed': len(moved), 'moved': moved, 'hip': hip_f, 'thigh': thigh_f}
 
 
-def goh_align_bone_lengths(src, tgt, mirrored=False, source_mode=None):
-    """完成源/目标手臂链的几何长度对齐。
+def goh_anchor_standard_mmd_leg_joints(src, tgt, mirrored=False):
+    """Converge standard-MMD leg pivots toward GOH rest landmarks.
 
-    GFA 原版在 3ds Max 中缩放起始骨（Arm、Elbow）；Blender/mmd_tools 的
-    rest 轴和子骨偏移并不满足“局部 Y = 骨段方向”，所以 KK/KKS 分支改为
-    世界空间直接把 Arm/Elbow/Wrist 的骨头定位到目标端点。这样既保留
-    蒙皮跟随，又不依赖错误的局部轴或模型常数。标准 MMD 保留旧 GFA
-    分支，避免改变其已有帧0兼容行为。
+    The GFA leg pass aligns directions and segment lengths, while
+    ``goh_align_leg_lateral`` applies the legacy visual hip/thigh spread.
+    Standard MMD rigs expose the same three-joint chain as GOH, so finish the
+    pose solve by translating each pivot in parent-to-child order.  X/Z are
+    matched exactly; Y uses ``STANDARD_MMD_LEG_LATERAL_REANCHOR`` because the
+    GOH leg spacing is wider than many MMD bodies.  Rotation, scale, and the
+    user-facing mesh width controls stay untouched.
+
+    Target landmarks are sampled from the immutable rest skeleton.  Moving a
+    parent first lets Blender update the child chain before the child is
+    converged, so the hip offset cannot accumulate at the knee/ankle.
     """
+    if (src is None or tgt is None or src.type != 'ARMATURE'
+            or tgt.type != 'ARMATURE'):
+        return {'changed': 0, 'max_error': 0.0,
+                'skipped': 'missing armatures'}
+
+    pairs = []
+    for side in ('L', 'R'):
+        target_side = ('r' if side == 'L' else 'l') if mirrored else side.lower()
+        pairs.extend((
+            # WaistCancel is the visible MMD hip root parent.  Anchor it
+            # before the deform chains so both primary and D legs share one
+            # GOH foot1 pivot without a parent gap.
+            ('WaistCancel_' + side, 'foot1' + target_side),
+            ('Leg_' + side, 'foot1' + target_side),
+            ('LegD_' + side, 'foot1' + target_side),
+            ('Knee_' + side, 'foot2' + target_side),
+            ('KneeD_' + side, 'foot2' + target_side),
+            ('Ankle_' + side, 'foot3' + target_side),
+            ('AnkleD_' + side, 'foot3' + target_side),
+        ))
+
+    def world_pose_head(name):
+        return (src.matrix_world @ src.pose.bones[name].matrix).translation
+
+    # Snapshot the post-GFA positions before moving any parent.  Children move
+    # when WaistCancel/Leg is translated, so using their live Y would make the
+    # lateral blend depend on pair ordering and over-shoot the knee.
+    initial_heads = {
+        source_name: world_pose_head(source_name)
+        for source_name, _target_name in pairs
+        if source_name in src.pose.bones
+    }
+    lateral_factor = max(0.0, min(1.0,
+                                   float(STANDARD_MMD_LEG_LATERAL_REANCHOR)))
+
+    def move_head(name, target):
+        pb = src.pose.bones[name]
+        current = world_pose_head(name)
+        delta = target - current
+        if delta.length <= 1e-7:
+            return 0
+        wm = src.matrix_world @ pb.matrix
+        pb.matrix = src.matrix_world.inverted() @ (
+            Matrix.Translation(delta) @ wm)
+        bpy.context.view_layer.update()
+        return 1
+
+    changed = 0
+    max_error = 0.0
+    errors = {}
+    for source_name, target_name in pairs:
+        if (source_name not in src.pose.bones
+                or target_name not in tgt.data.bones):
+            continue
+        target = _rest_wpos(tgt, target_name).copy()
+        # Match GOH in depth/height, but narrow the source toward its own
+        # post-GFA lateral position.  Ankle Y remains fully matched because
+        # the target and source shoe pivots are already nearly coincident.
+        if source_name.startswith(('WaistCancel_', 'Leg_', 'LegD_',
+                                   'Knee_', 'KneeD_')):
+            initial = initial_heads.get(source_name)
+            if initial is not None:
+                target.y = initial.y + (target.y - initial.y) * lateral_factor
+        changed += move_head(source_name, target)
+        error = float((world_pose_head(source_name) - target).length)
+        errors[source_name] = error
+        max_error = max(max_error, error)
+
+    if changed:
+        bpy.context.view_layer.update()
+        print('[mmd-leg] GOH pivot anchors (Y blend %.2f): %d joints, max %.6g'
+              % (lateral_factor, changed, max_error))
+    else:
+        errors = {}
+    src['mowas2_standard_mmd_leg_anchor'] = bool(changed)
+    src['mowas2_standard_mmd_leg_lateral_factor'] = lateral_factor
+    result = {'changed': changed, 'max_error': max_error,
+              'lateral_factor': lateral_factor, 'errors': errors}
+    if not changed:
+        result['skipped'] = 'standard MMD leg chain not found'
+    return result
+
+
+def _goh_place_hand_chain_world(src, tgt, mirrored=False, tag='hand'):
+    """Hard-place source finger joints onto the GOH palm chain in world space.
+
+    Workshop 3799531858 scaled the MiddleFinger2 proxy so the posed hand
+    landed on GOH palm3. Doing that with Blender local-Y scale twists MMD
+    finger children. Keep the same animation-safe hard alignment by
+    translating each finger head around the already-anchored Wrist.
+    Wrist itself must already sit on hand_rot1.
+    """
+    operation_scene = _scene_for_objects(src, tgt)
+
     def ww(a, n):
-        return a.matrix_world @ a.pose.bones[n].head
+        return _rest_wpos(a, n) if a is tgt else _wpos(a, n)
 
     def wt(a, n):
-        return a.matrix_world @ a.pose.bones[n].tail
+        return _rest_wtail(a, n) if a is tgt else (
+            a.matrix_world @ a.pose.bones[n].tail)
 
-    source_mode = source_mode or detect_source_mode(tgt=tgt, src=src)
-    if source_mode == 'kk':
-        def move_head_world(bone_name, target_pos):
-            if bone_name not in src.pose.bones:
-                return 0
-            pb = src.pose.bones[bone_name]
-            current = (src.matrix_world @ pb.matrix).translation
-            delta = target_pos - current
-            if delta.length < 1e-6:
-                return 0
-            world = src.matrix_world @ pb.matrix
-            pb.matrix = src.matrix_world.inverted() @ (
-                Matrix.Translation(delta) @ world)
-            bpy.context.view_layer.update()
-            return 1
-
-        changed = 0
-
-        # 先锚肩，再依父→子顺序定位肘和腕；父骨移动后立即更新依赖图，
-        # 后续端点读到的就是最新父链。mirrored 时源 L/R 对应目标反侧。
-        # Arm/Elbow/Wrist 必须先锚到目标动画的真实枢轴，绝不能绕世界中线
-        # 缩放；肩宽倍率随后只改冻结几何，否则 0.90 会把腕缩入前臂 10%。
-        for side in ('L', 'R'):
-            tgt_side = ('r' if side == 'L' else 'l') if mirrored else side.lower()
-            targets = (
-                ('Arm_' + side, 'hand1' + tgt_side),
-                ('Elbow_' + side, 'hand2' + tgt_side),
-                ('Wrist_' + side, 'hand_rot1' + tgt_side),
-            )
-            for source_bone, target_bone in targets:
-                if target_bone not in tgt.pose.bones:
-                    continue
-                tp = ww(tgt, target_bone)
-                changed += move_head_world(source_bone, tp)
-
-        # GFA 的下臂长度校准还用 MiddleFinger2 作为手端代理。KK
-        # 分支不能再沿 mmd_tools 的局部 Y 缩放；以 Wrist 为锚，在世界空间
-        # 按目标 hand_rot1→palm3 链长等比重定位全部手指关节，保留指间
-        # 横向间距和当前卷曲姿态，避免短/长模板把指节压进掌心。
-        for side in ('L', 'R'):
-            tgt_side = ('r' if side == 'L' else 'l') if mirrored else side.lower()
-            wrist_name = 'Wrist_' + side
-            if wrist_name not in src.pose.bones:
-                continue
-            hand_tail = None
-            for target_name in ('palm3' + tgt_side, 'palm2' + tgt_side,
-                                'palm1' + tgt_side):
-                if target_name in tgt.pose.bones:
-                    hand_tail = wt(tgt, target_name)
-                    break
-            # 手链必须跟真实 hand_rot1/palm 枢轴；肩宽倍率不参与手长。
-            middle = _finger_bones(src, 'MiddleFinger', side)
-            source_end_name = ('MiddleFinger2_' + side
-                               if 'MiddleFinger2_' + side in src.pose.bones
-                               else (middle[-1] if middle else None))
-            target_wrist_name = 'hand_rot1' + tgt_side
-            if (hand_tail is None or source_end_name is None
-                    or target_wrist_name not in tgt.pose.bones):
-                continue
-            wrist_pos = ww(src, wrist_name)
-            source_end = ww(src, source_end_name)
-            source_len = (source_end - wrist_pos).length
-            target_len = (hand_tail - ww(tgt, target_wrist_name)).length
-            if source_len < 1e-6 or target_len < 1e-6:
-                continue
-            ratio = target_len / source_len
-            # 手掌/腕部连续（可选开关）：极端手长差会让指根脱离腕部。
-            # 开启后整链均匀缩放改为分段渐变：指根 (i=0) 保持腕部距离、
-            # 指尖按 ratio 伸展 —— 手掌始终贴住腕部，代价是中间指节
-            # 不再完全贴合目标手长（KK 已验证模型默认关闭不受影响）。
-            blend = _goh_hand_clamp()
-            if blend:
-                _clo, _chi = GOH_HAND_RATIO_CLAMP
-                ratio = max(_clo, min(_chi, ratio))
-            source_dir = (source_end - wrist_pos).normalized()
-            target_dir = (hand_tail - ww(tgt, target_wrist_name)).normalized()
-            hand_rot = source_dir.rotation_difference(target_dir)
-            desired = {}
-            for finger in ('IndexFinger', 'MiddleFinger', 'RingFinger',
-                           'LittleFinger', 'Thumb'):
-                chain = _finger_bones(src, finger, side)
-                n = len(chain)
-                for i, bone_name in enumerate(chain):
-                    if blend and n > 1:
-                        f = 1.0 + (ratio - 1.0) * (i / (n - 1))
-                    else:
-                        f = ratio
-                    offset = ww(src, bone_name) - wrist_pos
-                    desired[bone_name] = wrist_pos + (hand_rot @ offset) * f
-            hand_changed = 0
-            for bone_name, target_pos in desired.items():
-                hand_changed += move_head_world(bone_name, target_pos)
-            changed += hand_changed
-            final_end = ww(src, source_end_name)
-            print('[hand-kk] %s chain ratio=%.4f, end residual=%.5f, moved=%d'
-                  % (side, ratio, (final_end - hand_tail).length, hand_changed))
-        print('[arm-kk] target-driven arm endpoints aligned:', changed)
-        return changed
-
-    def _scale_local_y(arm, bone_name, ratio):
-        b = arm.pose.bones[bone_name]
-        b.matrix = b.matrix @ Matrix.Scale(ratio, 4, Vector((0.0, 1.0, 0.0)))
+    def move_head_world(bone_name, target_pos):
+        if bone_name not in src.pose.bones:
+            return 0
+        pb = src.pose.bones[bone_name]
+        current = (src.matrix_world @ pb.matrix).translation
+        delta = target_pos - current
+        if delta.length < 1e-6:
+            return 0
+        world = src.matrix_world @ pb.matrix
+        pb.matrix = src.matrix_world.inverted() @ (
+            Matrix.Translation(delta) @ world)
+        bpy.context.view_layer.update()
+        return 1
 
     changed = 0
     for side in ('L', 'R'):
-        sl = side.lower()
-        # 源中指第 2 节 (KK/MMD 都有 MiddleFinger2_*; 缺则回退 MiddleFinger1_*)
-        m2s = ('MiddleFinger2_' + side if ('MiddleFinger2_' + side) in src.pose.bones
-               else 'MiddleFinger1_' + side)
-        # 目标手长: hand_rot1 head → palm3 tail (真实手链全长 0.36+1.29+0.58+0.20
-        # ≈ 2.43; v10a 曾误用 palm1 head (=hand_rot1 旁边, 只有 0.36) → 手没拉伸)
+        tgt_side = ('r' if side == 'L' else 'l') if mirrored else side.lower()
+        wrist_name = 'Wrist_' + side
+        if wrist_name not in src.pose.bones:
+            continue
         hand_tail = None
-        for hn in ('palm3' + sl, 'palm2' + sl, 'palm1' + sl):
-            if hn in tgt.pose.bones:
-                hand_tail = wt(tgt, hn)
+        for target_name in ('palm3' + tgt_side, 'palm2' + tgt_side,
+                            'palm1' + tgt_side):
+            if target_name in tgt.pose.bones:
+                hand_tail = wt(tgt, target_name)
                 break
-        # 手链目标使用真实 palm 枢轴；肩宽倍率不参与手链，只在冻结后改肩部几何。
-        pairs = (
-            # (源子骨, 源段起点, 源段末端, 目标起点, 目标末端(可为None→用target骨tail))
-            ('Elbow_' + side, 'Arm_' + side, 'Elbow_' + side, 'hand1' + sl, 'hand2' + sl),
-            ('Wrist_' + side, 'Elbow_' + side, 'Wrist_' + side, 'hand2' + sl, 'hand_rot1' + sl),
-            (m2s, 'Wrist_' + side, m2s, 'hand_rot1' + sl, None),
-        )
-        for bname, s0, s1, t0, t1 in pairs:
-            try:
-                p0 = ww(src, s0); p1 = ww(src, s1)
-                q0 = ww(tgt, t0)
-                q1 = hand_tail if t1 is None else ww(tgt, t1)
-            except KeyError:
-                continue
-            if q1 is None:
-                continue
-            Lcur = (p1 - p0).length
-            Lnew = (q1 - q0).length
-            if Lcur < 1e-6 or Lnew < 1e-6:
-                continue
-            ratio = Lnew / Lcur
-            # 只钳制手掌段 (t1 is None = m2s→palm3 手链): 上臂/前臂必须
-            # 精确对齐目标长度, 不能钳; 手链过度拉伸才会撕开腕掌交界。
-            if t1 is None and _goh_hand_clamp():
-                _clo, _chi = GOH_HAND_RATIO_CLAMP
-                ratio = max(_clo, min(_chi, ratio))
-            _scale_local_y(src, bname, ratio)
-            bpy.context.view_layer.update()
-            changed += 1
-    # 世界坐标重新锚定 (MMD 分支): _scale_local_y 局部矩阵右乘会把
-    # 平移列一起缩放 → Elbow/Wrist 的 head 被拉离目标端点。缩放后把
-    # Arm/Elbow/Wrist 精确放回目标动画的真实枢轴；肩宽倍率不参与。
+        middle = _finger_bones(src, 'MiddleFinger', side)
+        source_end_name = ('MiddleFinger2_' + side
+                           if 'MiddleFinger2_' + side in src.pose.bones
+                           else (middle[-1] if middle else None))
+        target_wrist_name = 'hand_rot1' + tgt_side
+        if (hand_tail is None or source_end_name is None
+                or target_wrist_name not in tgt.pose.bones):
+            continue
+        wrist_pos = ww(src, wrist_name)
+        source_end = ww(src, source_end_name)
+        source_len = (source_end - wrist_pos).length
+        target_len = (hand_tail - _rest_wpos(tgt, target_wrist_name)).length
+        if source_len < 1e-6 or target_len < 1e-6:
+            continue
+        ratio = target_len / source_len
+        blend = _goh_hand_clamp(operation_scene)
+        if blend:
+            _clo, _chi = GOH_HAND_RATIO_CLAMP
+            ratio = max(_clo, min(_chi, ratio))
+        source_dir = (source_end - wrist_pos).normalized()
+        target_dir = (hand_tail - _rest_wpos(tgt, target_wrist_name)).normalized()
+        hand_rot = source_dir.rotation_difference(target_dir)
+        desired = {}
+        for finger in ('IndexFinger', 'MiddleFinger', 'RingFinger',
+                       'LittleFinger', 'Thumb'):
+            chain = _finger_bones(src, finger, side)
+            n = len(chain)
+            for i, bone_name in enumerate(chain):
+                if blend and n > 1:
+                    f = 1.0 + (ratio - 1.0) * (i / (n - 1))
+                else:
+                    f = ratio
+                offset = ww(src, bone_name) - wrist_pos
+                desired[bone_name] = wrist_pos + (hand_rot @ offset) * f
+        hand_changed = 0
+        for bone_name, target_pos in desired.items():
+            hand_changed += move_head_world(bone_name, target_pos)
+        changed += hand_changed
+        final_end = ww(src, source_end_name)
+        print('[%s] %s chain ratio=%.4f, end residual=%.5f, moved=%d'
+              % (tag, side, ratio, (final_end - hand_tail).length, hand_changed))
+    return changed
+
+
+def goh_align_bone_lengths(src, tgt, mirrored=False, source_mode=None,
+                           preserve_source_hand=False):
+    """完成源/目标手臂链的几何长度对齐。
+
+    GFA 原版在 3ds Max 中缩放起始骨（Arm、Elbow）；Blender/mmd_tools 的
+    rest 轴和子骨偏移并不满足“局部 Y = 骨段方向”。标准 PMX 与 KK/KKS
+    均按父→子顺序把 Arm/Elbow/Wrist 定位到目标真实关节；骨段的纵向伸缩
+    交给冻结时的连续蒙皮处理，不把非等比缩放传给 twist、手掌和手指。
+    标准 PMX 保留已经解算的手掌/手指姿态，KK 保持原来的手链定位流程。
+    """
+    source_mode = source_mode or detect_source_mode(tgt=tgt, src=src)
+    def move_head_world(bone_name, target_pos):
+        if bone_name not in src.pose.bones:
+            return 0
+        pb = src.pose.bones[bone_name]
+        current = (src.matrix_world @ pb.matrix).translation
+        delta = target_pos - current
+        if delta.length < 1e-6:
+            return 0
+        world = src.matrix_world @ pb.matrix
+        pb.matrix = src.matrix_world.inverted() @ (
+            Matrix.Translation(delta) @ world)
+        bpy.context.view_layer.update()
+        return 1
+
+    changed = 0
+    # 先锚肩，再定位肘、腕；每次移动后更新父链。肩宽倍率不参与手臂关节。
     for side in ('L', 'R'):
         tgt_side = ('r' if side == 'L' else 'l') if mirrored else side.lower()
         for source_bone, target_bone in (('Arm_' + side, 'hand1' + tgt_side),
                                          ('Elbow_' + side, 'hand2' + tgt_side),
                                          ('Wrist_' + side, 'hand_rot1' + tgt_side)):
-            if (source_bone.startswith('Wrist_') and source_mode == 'mmd'
-                    and not GOH_DIRECT_MMD_WRIST_REANCHOR):
+            if target_bone not in tgt.pose.bones:
                 continue
-            if source_bone not in src.pose.bones or target_bone not in tgt.pose.bones:
-                continue
-            tp = ww(tgt, target_bone)
-            cur = (src.matrix_world @ src.pose.bones[source_bone].matrix).translation
-            d = tp - cur
-            if d.length < 1e-6:
-                continue
-            wm = src.matrix_world @ src.pose.bones[source_bone].matrix
-            src.pose.bones[source_bone].matrix = (
-                src.matrix_world.inverted() @ (Matrix.Translation(d) @ wm))
-            bpy.context.view_layer.update()
-            changed += 1
-    print('[arm] GFA 源骨骼分段长度缩放: 上臂+前臂 共调整 %d 段 (长臂模板)' % changed)
+            changed += move_head_world(source_bone, _rest_wpos(tgt, target_bone))
+
+    # 只保留 KK 已有的手链重定位；标准 PMX 不硬摆手指，也不缩放手掌。
+    if source_mode == 'kk' and not preserve_source_hand:
+        changed += _goh_place_hand_chain_world(
+            src, tgt, mirrored=mirrored, tag='hand-kk')
+    print('[arm-%s] target-driven arm endpoints aligned: %d'
+          % (source_mode, changed))
     return changed
 
 
-def align_arms_auto(src, tgt, mirrored, source_mode=None):
+@_preserve_pose_context
+def align_arms_auto(src, tgt, mirrored, source_mode=None, preserve_source_hand=False):
     """帧0 自适应手臂对齐（步骤3 对齐 与 完整导出 共用入口）。
 
     KK/KKS 源（T-pose）直接走 align_arms（现有成熟流程）；
-    标准 MMD 源（A-pose/垂手, 帧0 不同）先 lift_arms_to_tpose 抬到 T-pose
-    再走同一路径 —— 避免非 T-pose 起始导致腕落点错误（实测: 手陷进身体）。
+    标准 MMD 从原始姿势直接求解，不从近直线肘平面推断轴向 roll；
+    最后按真实关节端点修正蒙皮段，使肩、上臂、前臂连续。
     KK/KKS 与标准 MMD 额外按源 Wrist rest 法向推导掌心向下 roll；
     不使用固定 180°。
     返回 (pose, angle_deg)。
     """
     source_mode = source_mode or detect_source_mode(tgt=tgt, src=src)
+    operation_scene = _scene_for_objects(src, tgt)
     pose, ang = detect_arm_pose(src)
     print('[arm] source arm pose: %s (上臂与水平夹角 %.1f°) | '
-          'KK/T-pose 直接对齐; MMD A-pose/垂手先抬臂'
+          'standard MMD: direct segment solve; KK: existing pose path'
           % (pose, ang))
     # GOH 版 (2026-08-18): 头部归一化 + 微调 (GFA Step0.5 + Step2) ——
     # 在手臂对齐之前做 (源头部大小匹配 GOH 骨架比例, 避免头大/头小)。
     # 还原 GFA: GOH_GFA_SKIP_HEAD_NORM=False → 执行 goh_normalize_head
     # (GFA Step0.5 固定期望比例 + Step2 Neck×0.925 / Head×0.85 微调)。
-    if (_goh_hand_split() and source_mode != 'kk'
+    if (_goh_hand_split(operation_scene) and source_mode != 'kk'
             and not GOH_GFA_SKIP_HEAD_NORM):
         if _has_standard_mmd_shoulder_chain(src):
             # The GOH MDL has no reference head mesh/eye landmarks.  Applying
@@ -5368,14 +7388,17 @@ def align_arms_auto(src, tgt, mirrored, source_mode=None):
                 goh_normalize_head(src, tgt)
             except Exception as e:
                 print('[head] normalize skip:', e)
-    if _goh_enlarge_head():
+    if _goh_enlarge_head(operation_scene):
         try:
-            goh_enlarge_head(src, _goh_head_scale())
+            goh_enlarge_head(src, _goh_head_scale(operation_scene))
         except Exception as e:
             print('[head] optional enlarge skip:', e)
-    if pose != 'tpose':
+    if pose != 'tpose' and source_mode != 'mmd':
         lift_arms_to_tpose(src)
         print('[arm] lifted non-T-pose arms to T-pose')
+    # Standard MMD is solved directly from its source pose by align_arms.
+    # A pre-lift here was immediately erased by that function's reset. Do
+    # not add a second, elbow-plane-derived axial roll to a near-straight arm.
     # v14 (2026-08-19): 手部修复三件套 —— 实测 (v13_step2t_probe) 全部达标:
     #   腕 delta 0.0/0.0、肘 delta 0.008/0.009、肘角 bend 0.13/0.12==目标。
     # ① 上身链 scale 归一【必须放在 align_arms 之前】: goh_gfa_bone_align 段4
@@ -5411,7 +7434,7 @@ def align_arms_auto(src, tgt, mirrored, source_mode=None):
                      if x in src.pose.bones), None)
         if not _shc or hand_t not in tgt.pose.bones:
             continue
-        _tp = (tgt.matrix_world @ tgt.pose.bones[hand_t].matrix).translation
+        _tp = _rest_wpos(tgt, hand_t)
         _cur = (src.matrix_world @ src.pose.bones[_shc].matrix).translation
         _d = Vector((0.0, _tp.y - _cur.y, _tp.z - _cur.z))
         if _d.length > 1e-4:
@@ -5419,7 +7442,7 @@ def align_arms_auto(src, tgt, mirrored, source_mode=None):
             src.pose.bones[_shc].matrix = (
                 src.matrix_world.inverted() @ (Matrix.Translation(_d) @ _wm))
             bpy.context.view_layer.update()
-    align_arms(src, tgt, mirrored)
+    align_arms(src, tgt, mirrored, elbow_roll=source_mode != 'mmd')
     # ② 平移落位 (直接移到目标骨位置, 保持当前姿态的旋转)
     #    注意: 每骨移动后必须 view_layer.update() —— pose_bone.matrix 是
     #    骨架空间矩阵 (含父链), 移动 Elbow 后不 update 的话 Wrist.matrix
@@ -5436,7 +7459,7 @@ def align_arms_auto(src, tgt, mirrored, source_mode=None):
             if _bn not in src.pose.bones or _tbn not in tgt.pose.bones:
                 continue
             _cur = (src.matrix_world @ src.pose.bones[_bn].matrix).translation
-            _tgt = (tgt.matrix_world @ tgt.pose.bones[_tbn].matrix).translation
+            _tgt = _rest_wpos(tgt, _tbn)
             _d = _tgt - _cur
             if _d.length < 1e-7:
                 continue
@@ -5446,13 +7469,12 @@ def align_arms_auto(src, tgt, mirrored, source_mode=None):
             bpy.context.view_layer.update()
     bpy.context.view_layer.update()
 
-    # KK/KKS T-pose 与标准 MMD A-pose 的源手掌 rest 法向均以
-    # 手掌几何的世界 -Z 为基准；align_arms 只匹配肩→腕方向，会留下
-    # 绕该轴的外翻 roll。把这个
-    # rest 法向经当前 Wrist 姿态带到世界，再求绕肩→腕轴转向 -Z 的
-    # 有符号角度。该角度由骨架 rest/当前姿态推导，不是固定 180°。
+    # Workshop 3799531858: KK and standard MMD both roll the palm to world -Z
+    # around the shoulder→wrist axis. t15 replaced this with a GOH-palm1 frame
+    # match that rolled the left wrist -83° and twisted the hand. Reverted.
     if source_mode in ('kk', 'mmd'):
         roll_values = []
+        native_palms = {}
         for side in ('L', 'R'):
             arm_name = 'Arm_' + side
             wrist_name = 'Wrist_' + side
@@ -5467,8 +7489,19 @@ def align_arms_auto(src, tgt, mirrored, source_mode=None):
             axis.normalize()
             rest_wm = (src.matrix_world
                         @ src.pose.bones[wrist_name].bone.matrix_local)
-            palm_local = (rest_wm.to_3x3().inverted()
-                          @ Vector((0.0, 0.0, -1.0)))
+            rest_palm = Vector((0.0, 0.0, -1.0))
+            if src.get('gem2_source_game') == 'nz':
+                from .nz_rig import palm_reference
+                # Preserve the native upper garment frame here. NZ's true
+                # palm and its continuous arm surface are solved separately
+                # after the final limb endpoints, without flipping wide sleeves.
+                reference = palm_reference(src, side)
+                if reference is None:
+                    print('[arm-nz] missing palm landmarks; keep source roll:', side)
+                    native_palms[side] = {'fallback': 'missing native palm landmarks'}
+                    continue
+                rest_palm = (src.matrix_world.to_3x3() @ -reference).normalized()
+            palm_local = rest_wm.to_3x3().inverted() @ rest_palm
             palm_world = (wrist_wm.to_3x3() @ palm_local).normalized()
             palm_proj = palm_world - axis * palm_world.dot(axis)
             down = Vector((0.0, 0.0, -1.0))
@@ -5487,6 +7520,11 @@ def align_arms_auto(src, tgt, mirrored, source_mode=None):
                 @ Matrix.Translation(-pivot) @ arm_wm)
             bpy.context.view_layer.update()
             roll_values.append((side, math.degrees(roll)))
+            if src.get('gem2_source_game') == 'nz':
+                native_palms[side] = dict(rest_normal=list(rest_palm),
+                    roll_degrees=math.degrees(roll), reference='native_metacarpal_plane')
+        if native_palms:
+            src['gem2_nz_palm_alignment'] = json.dumps(native_palms, sort_keys=True)
         if roll_values:
             print('[arm-hand] palm-down roll derived:',
                   ', '.join('%s=%.2f°' % v for v in roll_values))
@@ -5496,32 +7534,37 @@ def align_arms_auto(src, tgt, mirrored, source_mode=None):
         pose_hands(src, tgt, mirrored, elbow_cap=0.0)
     else:
         pose_hands(src, tgt, mirrored)
-    # GOH 版 (2026-08-18): 肩部微调 = GFA Step2 "Arm Further Fixing" 逐字移植
-    # (左臂 +3° XY +1.25° YZ / 右臂 -1.25° YZ, 绕 Arm 骨 head 世界轴旋转)。
-    if _goh_hand_split() and source_mode != 'kk':
+    # Standard PMX shoulders follow their own anatomical axes. GF2's fixed
+    # left/right angles are not a general correction for another source rig.
+    if (_goh_hand_split(operation_scene)
+            and source_mode not in ('kk', 'mmd')):
         goh_shoulder_fix(src)
         print('[arm] GOH shoulder fix applied (GFA Arm Further Fixing)')
-    elif _goh_hand_split():
-        print('[arm-kk] skip GF2 shoulder further-fixing')
+    elif _goh_hand_split(operation_scene):
+        print('[arm-%s] skip GF2 shoulder further-fixing' % source_mode)
     # GOH 版 (2026-08-18): 手指姿态对齐 —— 使源手指朝向 GOH palm 骨链方向,
     # 配合分指权重让手部 IK/FK 对得上 (源张开直指 vs GOH 半握 rest 的大角度
     # 变形问题); 含 GFA 角度制卷曲 + 手腕姿态角。
-    if _goh_hand_split():
+    if _goh_hand_split(operation_scene):
         goh_align_fingers(src, tgt, source_mode=source_mode)
         print('[arm] GOH fingers aligned to palm chain (分指模式, GFA AutoRotateFinger)')
-    # 手臂管线最后收敛骨段端点：KK/KKS 始终执行世界空间目标定位；
-    # 标准 MMD 沿用原长臂开关和旧 GFA 兼容分支。
-    if _goh_gfa_longarm() or source_mode == 'kk':
+    # 两种 PMX 都按实际目标 rest 收敛关节端点，不依赖长臂模板开关。
+    # 简化肩链或自选短臂目标也需要连续蒙皮的真实肩、肘、腕锚点。
+    if (_goh_gfa_longarm(operation_scene) or source_mode in ('kk', 'mmd')
+            or _target_is_long_arm_rest(tgt)):
         try:
             goh_align_bone_lengths(src, tgt, mirrored=mirrored,
-                                    source_mode=source_mode)
+                                    source_mode=source_mode,
+                                    preserve_source_hand=preserve_source_hand)
         except Exception as e:
             print('[arm] bone length scale skip:', e)
-    if source_mode == 'mmd' and _has_standard_mmd_shoulder_chain(src):
+    if source_mode == 'mmd':
         try:
-            goh_tune_standard_mmd_upper_chest(src, tgt)
+            goh_match_mmd_arm_to_goh_rest(src, tgt, mirrored=mirrored)
         except Exception as e:
-            print('[shoulder-mmd] upper-chest tune skip:', e)
+            print('[arm] GOH rest snap skip:', e)
+    if source_mode == 'mmd':
+        goh_tune_standard_mmd_upper_chest(src, tgt)
     elif source_mode == 'kk':
         try:
             goh_tune_kk_upper_chest(src, tgt)
@@ -5531,20 +7574,190 @@ def align_arms_auto(src, tgt, mirrored, source_mode=None):
             goh_attach_kk_bust_accessories(src)
         except Exception as e:
             print('[kk-bust] accessory attach skip:', e)
-        for obj in bpy.context.scene.objects:
-            if obj.type != 'MESH':
-                continue
-            if not any(mod.type == 'ARMATURE' and mod.object is src
-                       for mod in obj.modifiers):
-                continue
-            try:
-                goh_soften_kk_collar_weights(obj, src)
-            except Exception as e:
-                print('[kk-collar] source soften skip:', e)
+        if _goh_kk_collar_soften_enabled(operation_scene):
+            for obj in (operation_scene.objects
+                        if operation_scene is not None else ()):
+                if obj.type != 'MESH':
+                    continue
+                if not any(mod.type == 'ARMATURE' and mod.object is src
+                           for mod in obj.modifiers):
+                    continue
+                try:
+                    goh_soften_kk_collar_weights(obj, src)
+                except Exception as e:
+                    print('[kk-collar] source soften skip:', e)
+        else:
+            print('[kk-collar] skipped for narrow SKELETON (v34 source collar retained)')
+    # Last: Elbow/hand2 and Wrist/hand_rot1 share BOTH endpoints. Must run
+    # after length-align, rest-head snap and shoulder tune — those can
+    # drag a twist-parented Elbow. Fingers are re-seated inside.
+    try:
+        goh_hard_align_arm_bone_ends(src, tgt, mirrored=mirrored)
+    except Exception as e:
+        print('[arm-ends] hard align skip:', e)
+    # 标准 PMX 分支：冻结前把扭转骨（捩/ArmTwist*/HandTwist*）的姿势旋转清零，
+    # 否则那份旋转会被烤进冻结几何 = 上臂麻花。KK 分支不调用。
+    if str(source_mode or '') == 'mmd':
+        try:
+            twist_result = goh_neutralize_twist_bones(src)
+            if twist_result.get('skipped') and isinstance(
+                    twist_result.get('skipped'), list):
+                print('[twist] kept %d unrelated helper bones'
+                      % len(twist_result['skipped']))
+        except Exception as e:
+            print('[twist] neutralize skip:', e)
+        # v1 forced Shoulder/Arm/Elbow skin endpoints onto the target and
+        # stretched Chisaki upper arms to 2.10/2.17 local scale while shrinking
+        # the shoulder to 0.74/0.76. Preserve the solved source proportions;
+        # do not propagate another parent scale through the weighted chain.
+        goh_align_standard_upper_arm_deformation(src, tgt, mirrored=mirrored)
+        goh_finalize_standard_mmd_arm_pose(src, tgt)
     return pose, ang
 
 
-def align_arms(src, tgt, mirrored, iters=4):
+# 标准 PMX 分支：冻结前清零扭转骨姿势旋转（见 goh_neutralize_twist_bones）。
+# v2 按骨链职责和实际臂段位置筛选，避免把躯干/附件中同名的 twist
+# 控制骨一并清掉。
+TWIST_NEUTRALIZE_VERSION = 2
+
+
+def goh_neutralize_twist_bones(src, force=False):
+    """Clear only arm/forearm twist rotations before PMX geometry is frozen.
+
+    A name-only ``Twist`` check also catches spine, skirt, weapon and IK helper
+    bones.  Those controls can carry weights or drive unrelated descendants, so
+    they must keep their pose.  A candidate is accepted when its own canonical
+    role/name or its nearest mapped ancestor identifies an upper-arm or
+    forearm chain, and its posed head lies in that side's anatomical segment.
+    Weights are never removed; mapped twist groups still roll up through the
+    normal casting path.
+    """
+    version = TWIST_NEUTRALIZE_VERSION
+    marker = 'mowas2_twist_neutralized_version'
+    if src is None or src.type != 'ARMATURE':
+        return {'changed': 0, 'skipped': 'missing source'}
+    if not force and int(src.get(marker, 0)) >= version:
+        return {'changed': 0, 'skipped': 'already applied'}
+
+    def canonical_chain(bone):
+        result = []
+        current = bone
+        while current is not None:
+            canonical = resolve_pmx_bone(current.name)
+            if canonical:
+                result.append(canonical)
+            current = current.parent
+        return result
+
+    def side_from_name(name):
+        lower = str(name).casefold()
+        if (lower.endswith(('_l', '.l', ' left', 'left'))
+                or lower.endswith('左')):
+            return 'L'
+        if (lower.endswith(('_r', '.r', ' right', 'right'))
+                or lower.endswith('右')):
+            return 'R'
+        return None
+
+    def role_for(bone):
+        lower = bone.name.casefold()
+        if 'twist' not in lower and '捩' not in bone.name:
+            return None, None, []
+        chain = canonical_chain(bone)
+        side = side_from_name(bone.name)
+        role = None
+        # Nearest anatomical/twist ancestor wins. This handles numbered
+        # ArmTwist1/2/3 and HandTwist1/2/3 bones which are intentionally not
+        # all listed in bone_mapping_v2.py.
+        for canonical in chain:
+            canonical_side = side_from_name(canonical)
+            if canonical_side:
+                side = side or canonical_side
+            if canonical.startswith('ArmTwist_'):
+                role = 'upper'
+                break
+            if canonical.startswith('HandTwist_'):
+                role = 'fore'
+                break
+            if canonical.startswith(('Elbow_', 'Wrist_')):
+                role = 'fore'
+                break
+            if canonical.startswith(('Arm_', 'ShoulderC_')):
+                role = 'upper'
+                break
+        if role is None:
+            if 'armtwist' in lower or '腕捩' in bone.name:
+                role = 'upper'
+            elif 'handtwist' in lower or 'forearmtwist' in lower or '手捩' in bone.name:
+                role = 'fore'
+        return role, side, chain
+
+    def world_head(name):
+        pb = src.pose.bones.get(name)
+        return src.matrix_world @ pb.head if pb is not None else None
+
+    def segment_distance(point, start, finish):
+        axis = finish - start
+        length_sq = axis.length_squared
+        if length_sq <= 1e-12:
+            return (point - start).length, 0.0
+        t = max(-0.25, min(1.25, (point - start).dot(axis) / length_sq))
+        nearest = start + axis * t
+        return (point - nearest).length, t
+
+    changed = 0
+    skipped = []
+    selected = []
+    for pb in src.pose.bones:
+        role, side, chain = role_for(pb.bone)
+        if role is None or side is None:
+            if 'twist' in pb.name.casefold() or '捩' in pb.name:
+                skipped.append({'bone': pb.name, 'reason': 'unrelated chain'})
+            continue
+        start_name, end_name = (
+            ('Arm_' + side, 'Elbow_' + side)
+            if role == 'upper' else
+            ('Elbow_' + side, 'Wrist_' + side))
+        start, finish = world_head(start_name), world_head(end_name)
+        point = src.matrix_world @ pb.head
+        if start is not None and finish is not None:
+            distance, t = segment_distance(point, start, finish)
+            tolerance = max(0.35, (finish - start).length * 0.35)
+            if distance > tolerance:
+                skipped.append({'bone': pb.name, 'reason': 'outside anatomical arm segment',
+                                'distance': round(float(distance), 6),
+                                'tolerance': round(float(tolerance), 6)})
+                continue
+        elif not any(canonical.endswith('_' + side)
+                     and canonical.startswith(('ArmTwist', 'HandTwist', 'Arm_',
+                                               'Elbow_', 'ShoulderC_'))
+                     for canonical in chain):
+            skipped.append({'bone': pb.name, 'reason': 'missing arm landmarks'})
+            continue
+        try:
+            if pb.rotation_mode == 'QUATERNION':
+                pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+            elif pb.rotation_mode == 'AXIS_ANGLE':
+                pb.rotation_axis_angle = (0.0, 1.0, 0.0, 0.0)
+            else:
+                pb.rotation_euler = (0.0, 0.0, 0.0)
+            changed += 1
+            selected.append({'bone': pb.name, 'role': role, 'side': side,
+                             'deform': bool(pb.bone.use_deform)})
+        except Exception as exc:
+            skipped.append({'bone': pb.name, 'reason': 'rotation reset failed: %s' % exc})
+    bpy.context.view_layer.update()
+    details = {'version': version, 'selected': selected, 'skipped': skipped}
+    src[marker] = version
+    src['mowas2_twist_neutralized_details'] = json.dumps(details, sort_keys=True)
+    print('[twist] neutralized %d anatomical twist bones; skipped %d unrelated'
+          % (changed, len(skipped)))
+    return {'changed': changed, 'selected': selected, 'skipped': skipped,
+            'details': details}
+
+
+@_preserve_pose_context
+def align_arms(src, tgt, mirrored, iters=4, elbow_roll=True):
     """T-pose 手臂 → 垂手：绕肩关节旋转 + 肘弯 roll 迭代（不缩放骨头）。
 
     E6 修正：配对必须与 mirrored 一致——mirrored=False 时源左臂 → 目标左臂
@@ -5581,7 +7794,7 @@ def align_arms(src, tgt, mirrored, iters=4):
     # 肩关节 (hand1l/r), 再旋转下垂。代价: 肩部接缝(三角肌/斜方肌)拉伸。
     for p in pairs:
         src_arm = p['src_arm']
-        d = _wpos(tgt, p['tgt_shoulder']) - _wpos(src, src_arm)
+        d = _rest_wpos(tgt, p['tgt_shoulder']) - _wpos(src, src_arm)
         if d.length > 0.05:
             wm = src.matrix_world @ src.pose.bones[src_arm].matrix
             src.pose.bones[src_arm].matrix = (
@@ -5593,8 +7806,8 @@ def align_arms(src, tgt, mirrored, iters=4):
         for p in pairs:
             pivot = _wpos(src, p['src_arm'])
             v_src = _wpos(src, p['src_wrist']) - pivot
-            t_sh = _wpos(tgt, p['tgt_shoulder'])
-            v_tgt = _wpos(tgt, p['tgt_wrist']) - t_sh
+            t_sh = _rest_wpos(tgt, p['tgt_shoulder'])
+            v_tgt = _rest_wpos(tgt, p['tgt_wrist']) - t_sh
             n = v_src.cross(v_tgt)
             if n.length < 1e-6:
                 continue
@@ -5611,11 +7824,11 @@ def align_arms(src, tgt, mirrored, iters=4):
             # 肘角 9.6° vs 原版 4.4°)。这里绕肩旋转使源肘落到目标 肩→肘
             # 方向 (绕 肩→腕 轴旋转, 腕位置不变, 上臂方向对齐)。
             u_src = (_wpos(src, p['src_elbow']) - pivot).normalized()
-            u_tgt = (_wpos(tgt, p['tgt_elbow']) - t_sh).normalized()
+            u_tgt = (_rest_wpos(tgt, p['tgt_elbow']) - t_sh).normalized()
             axis_w = v_tgt.normalized()      # 肩→腕轴 (旋转不移动腕)
             u_src_p = u_src - axis_w * u_src.dot(axis_w)
             u_tgt_p = u_tgt - axis_w * u_tgt.dot(axis_w)
-            if u_src_p.length > 1e-4 and u_tgt_p.length > 1e-4:
+            if elbow_roll and u_src_p.length > 1e-4 and u_tgt_p.length > 1e-4:
                 u_src_p.normalize(); u_tgt_p.normalize()
                 roll2 = math.degrees(math.acos(max(-1.0, min(1.0,
                                          u_src_p.dot(u_tgt_p)))))
@@ -5626,9 +7839,9 @@ def align_arms(src, tgt, mirrored, iters=4):
             v_new = (_wpos(src, p['src_wrist']) - pivot).normalized()
             e_src = (_wpos(src, p['src_elbow']) - pivot
                      - ((_wpos(src, p['src_elbow']) - pivot).dot(v_new)) * v_new)
-            e_tgt = (_wpos(tgt, p['tgt_elbow']) - t_sh
-                     - ((_wpos(tgt, p['tgt_elbow']) - t_sh).dot(v_tgt.normalized())) * v_tgt.normalized())
-            if e_src.length > 1e-4 and e_tgt.length > 1e-4:
+            e_tgt = (_rest_wpos(tgt, p['tgt_elbow']) - t_sh
+                     - ((_rest_wpos(tgt, p['tgt_elbow']) - t_sh).dot(v_tgt.normalized())) * v_tgt.normalized())
+            if elbow_roll and e_src.length > 1e-4 and e_tgt.length > 1e-4:
                 e_src.normalize()
                 e_tgt.normalize()
                 sgn = 1.0 if e_src.cross(e_tgt).dot(v_new) > 0 else -1.0
@@ -5658,7 +7871,7 @@ def pose_hands(src, tgt, mirrored, elbow_cap=50.0, wrist_cap=18.0, iters=10):
         for _ in range(iters):
             piv = ww(src, eb)
             cur = ww(src, wb)
-            tgtp = ww(tgt, tn_w)
+            tgtp = _rest_wpos(tgt, tn_w)
             v1 = cur - piv
             v2 = tgtp - piv
             if v1.length < 1e-6 or v2.length < 1e-6:
@@ -5684,7 +7897,7 @@ def pose_hands(src, tgt, mirrored, elbow_cap=50.0, wrist_cap=18.0, iters=10):
         for _ in range(iters):
             piv = ww(src, wb)
             cur = ww(src, tipn)
-            tgtp = ww(tgt, tn_p3)
+            tgtp = _rest_wpos(tgt, tn_p3)
             v1 = cur - piv
             v2 = tgtp - piv
             if v1.length < 1e-6 or v2.length < 1e-6:
@@ -5703,13 +7916,55 @@ def pose_hands(src, tgt, mirrored, elbow_cap=50.0, wrist_cap=18.0, iters=10):
             bpy.context.view_layer.update()
 
 
+def freeze_aligned_mesh(mesh, src, tgt, mirrored=False, source_mode=None):
+    """Freeze MMD/KK arms from continuous skin segments, then run sliders."""
+    mode = source_mode or detect_source_mode(src=src, tgt=tgt)
+    if mode in {'mmd', 'kk'}:
+        from .standard_arm_skinning import freeze_arm_skinning
+        report = freeze_arm_skinning(
+            mesh, src, tgt, mirrored, freeze_mesh,
+            align_shoulders=(mode == 'mmd'))
+        if mode == 'kk':
+            mesh['mowas2_kk_arm_deform_version'] = KK_ARM_DEFORM_VERSION
+        else:
+            mesh['mowas2_standard_mmd_arm_alignment_version'] = \
+                STANDARD_MMD_ARM_ALIGNMENT_VERSION
+        return report
+    freeze_mesh(mesh)
+    return {'changed': 0}
+
+
 def freeze_mesh(mesh):
     """evaluated 顶点写回法冻结姿态（不要用 modifier_apply——parent 链缩放会双重变换）。"""
-    if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+    # ``freeze_mesh`` is called by the pipeline with an explicit mesh object,
+    # and is also used as a low-level helper in tests/tools.  Never switch the
+    # unrelated ``bpy.context.object`` just because another object is in Edit
+    # Mode.  The evaluated data path is valid for an object-mode target; an
+    # edit-mode target must be made active by its caller before freezing.
+    target_mode = getattr(mesh, 'mode', 'OBJECT')
+    if target_mode != 'OBJECT':
+        active = bpy.context.view_layer.objects.active
+        if active is not mesh:
+            raise RuntimeError(
+                'Cannot freeze a non-active mesh in Edit Mode; make the target active')
         bpy.ops.object.mode_set(mode='OBJECT')
     dg = bpy.context.evaluated_depsgraph_get()
     ev = mesh.evaluated_get(dg)
-    Mw = mesh.matrix_world.copy()
+    if len(ev.data.vertices) != len(mesh.data.vertices):
+        # This write-back path preserves the original vertex groups and mesh
+        # datablock.  A topology-changing modifier (Mirror, Solidify,
+        # Subsurf, Geometry Nodes, ...) cannot be represented by zip-based
+        # coordinate assignment; silently truncating it would corrupt the
+        # frozen mesh.  Refuse the ambiguous operation and let the caller use
+        # a topology-aware evaluated-mesh bake instead.
+        raise RuntimeError(
+            'Cannot freeze evaluated mesh with changed topology '
+            '(%d source vertices, %d evaluated vertices)'
+            % (len(mesh.data.vertices), len(ev.data.vertices)))
+    # ``ev.data`` belongs to the evaluated object.  Use its world matrix as
+    # well; pairing evaluated coordinates with the source object's matrix can
+    # bake an object constraint/parent override at the wrong location.
+    Mw = ev.matrix_world.copy()
     world_verts = [(Mw @ v.co).copy() for v in ev.data.vertices]
     if mesh.data.shape_keys:
         mesh.shape_key_clear()
@@ -5724,6 +7979,14 @@ def freeze_mesh(mesh):
     mesh.matrix_local = Matrix.Identity(4)
     for v, wv in zip(mesh.data.vertices, world_verts):
         v.co = wv
+    # A new freeze is a new neutral aligned state.  Discard any old composite
+    # preview baseline so the next slider change cannot restore geometry from a
+    # previous alignment snapshot.
+    for name in (_LIVE_PREVIEW_BASE,) + _LIVE_PREVIEW_BASELINES:
+        _remove_mesh_attribute(mesh, name)
+    for name in _LIVE_PREVIEW_MARKERS:
+        if name in mesh:
+            del mesh[name]
     mesh.data.update()
     bpy.context.view_layer.update()
 
@@ -5761,25 +8024,225 @@ def _restore_point_vectors(mesh, attribute, indices):
     return restored
 
 
+_BODY_CURVE_FOLLOW_SKIP_KW = (
+    'wing', 'sleeve', 'horn', 'jewel', 'earring', 'crown', 'hair',
+    'collar', 'coller', 'cape', 'cloak',
+)
+
+
+def _body_curve_layer_vertices(mesh):
+    """Body verts for radius sampling; clothing/inner/overlay follow the same scale."""
+    from .close_fit import (
+        _has_keyword, _slot_vertices, classify_slots, material_semantic,
+    )
+    overlay, body, _blocker, clothing, _accessory, inner, sheer = classify_slots(
+        mesh.data)
+    body_verts = _slot_vertices(mesh.data, body)
+    follow_slots = []
+    for index in list(clothing) + list(inner) + list(sheer) + list(overlay):
+        material = (mesh.data.materials[index]
+                    if index < len(mesh.data.materials) else None)
+        semantic = material_semantic(material) if material else ''
+        if _has_keyword(semantic, _BODY_CURVE_FOLLOW_SKIP_KW):
+            continue
+        follow_slots.append(index)
+    follow_verts = _slot_vertices(mesh.data, follow_slots)
+    return body_verts, follow_verts
+
+
+def _cloth_follow_gain(mesh):
+    """Per-vertex upper-body follow gain for garment slots. 1.0 = same as skin.
+
+    Two independent decisions, dictionary first:
+
+    1. Name dictionary.  Koikatsu exports keep stable slot tokens
+       (``ct_clothesTop``, ``cf_m_bra``, ``s_<character>_body_1`` ...), so a
+       token match is a strong prior for tight vs loose.
+    2. Measured clearance.  Renamed/custom slots fall back to the median
+       distance from the garment to the nearest body vertex, normalised by the
+       mesh bounding-box diagonal.  A garment painted on the skin has to move
+       with it; a coat or a skirt keeps its own flare.
+
+    Returns {vertex_index: gain}.  Vertices absent from the map are skin.
+    """
+    gains = {}
+    if mesh is None or mesh.type != 'MESH' or not mesh.data.materials:
+        return gains
+    try:
+        from .close_fit import (
+            _has_keyword, _slot_vertices, classify_slots, material_semantic,
+        )
+    except Exception:
+        return gains
+    try:
+        from mathutils.kdtree import KDTree
+    except Exception:
+        return gains
+    _overlay, body, _blocker, clothing, _acs, inner, sheer = classify_slots(
+        mesh.data)
+    overlay_slots = list(_overlay) if _overlay else []
+    slots = [index for index in
+             list(clothing) + list(inner) + list(sheer) + overlay_slots
+             if 0 <= index < len(mesh.data.materials)]
+    if not slots:
+        return gains
+    mesh_world = mesh.matrix_world
+    body_verts = sorted(_slot_vertices(mesh.data, body))
+    diag = 0.0
+    if mesh.data.vertices:
+        xs = [v.co.x for v in mesh.data.vertices]
+        ys = [v.co.y for v in mesh.data.vertices]
+        zs = [v.co.z for v in mesh.data.vertices]
+        diag = ((max(xs) - min(xs)) ** 2 + (max(ys) - min(ys)) ** 2
+                + (max(zs) - min(zs)) ** 2) ** 0.5
+    if diag <= 1e-6:
+        diag = 1.0
+    tree = None
+    if body_verts:
+        tree = KDTree(len(body_verts))
+        for order, index in enumerate(body_verts):
+            tree.insert(mesh_world @ mesh.data.vertices[index].co, order)
+        tree.balance()
+    per_slot = {}
+    for index in slots:
+        material = mesh.data.materials[index]
+        semantic = material_semantic(material) if material else ''
+        if _has_keyword(semantic, _BODY_CURVE_FOLLOW_SKIP_KW):
+            continue
+        verts = sorted(_slot_vertices(mesh.data, [index]))
+        if not verts:
+            continue
+        if _has_keyword(semantic, CLOTH_TIGHT_KW):
+            gain = CLOTH_GAIN_TIGHT
+        elif _has_keyword(semantic, CLOTH_LOOSE_KW):
+            gain = CLOTH_GAIN_LOOSE
+        elif tree is None:
+            gain = CLOTH_GAIN_SEMI
+        else:
+            step = max(1, len(verts) // CLOTH_FIT_SAMPLE_LIMIT)
+            samples = []
+            for vertex_index in verts[::step]:
+                _co, _idx, dist = tree.find(
+                    mesh_world @ mesh.data.vertices[vertex_index].co)
+                if dist is not None:
+                    samples.append(dist)
+            if len(samples) < 8:
+                gain = CLOTH_GAIN_SEMI
+            else:
+                samples.sort()
+                clearance = samples[len(samples) // 2] / diag
+                if clearance <= CLOTH_FIT_TIGHT:
+                    gain = CLOTH_GAIN_TIGHT
+                elif clearance >= CLOTH_FIT_LOOSE:
+                    gain = CLOTH_GAIN_LOOSE
+                else:
+                    gain = CLOTH_GAIN_SEMI
+        per_slot[index] = gain
+    for index, gain in per_slot.items():
+        if gain <= 1e-6:
+            continue
+        for vertex_index in _slot_vertices(mesh.data, [index]):
+            if gain > gains.get(vertex_index, 0.0):
+                gains[vertex_index] = gain
+    return gains
+
+
+
+def _restore_body_curve_arm_contamination(mesh, src, tgt, mirrored=False):
+    """Undo only the old lower-body field baked into source arm vertices.
+
+    The ankle baseline is captured immediately after body_curve. Its difference
+    from the foot baseline isolates that pass without rebuilding the source or
+    touching skin weights. Move later arm baselines with the correction, then
+    recompute radial arm thickness from the corrected baseline.
+    """
+    if (not 0 < int(mesh.get('mowas2_body_curve_version', 0)) < 13
+            or detect_source_mode(src=src, tgt=tgt) != 'mmd'):
+        return 0
+    before = mesh.data.attributes.get('gem2_foot1_spacing_base')
+    arm_region = mesh.data.attributes.get('gem2_source_arm_weight')
+    if before is None:
+        return 0
+    after = mesh.data.attributes.get('gem2_ankle_smooth_base')
+    if after is None or arm_region is None:
+        raise RuntimeError('旧身形快照缺少手臂恢复基准，请从原 PMX 重新执行步骤3。')
+    later = [mesh.data.attributes.get(name) for name in (
+        'gem2_ankle_smooth_base', 'gem2_arm_inset_base',
+        'gem2_arm_thickness_base', 'gem2_shoulder_inset_base')]
+    later = [a for a in later if a is not None]
+    corrections = []
+    for vertex in mesh.data.vertices:
+        i = vertex.index
+        if arm_region.data[i].value <= 1e-7:
+            continue
+        delta = after.data[i].vector - before.data[i].vector
+        if delta.length > 1e-7:
+            corrections.append((i, delta.copy()))
+    for i, delta in corrections:
+        mesh.data.vertices[i].co -= delta
+        for attribute in later:
+            attribute.data[i].vector -= delta
+    if corrections and mesh.data.attributes.get('gem2_arm_thickness_base') is not None:
+        # The old radial result was evaluated around the displaced glove.
+        # Re-evaluate it so exposed fingers and their cuffs share one field.
+        goh_adjust_arm_thickness_geometry(mesh, src, tgt, mirrored, force=True)
+    if corrections:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+        print('[body] restored arm/glove vertices affected by leg sliders:',
+              len(corrections))
+    return len(corrections)
+
 def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
-    """Apply reversible ik_updown width and foot1 spacing without rest edits.
+    """Apply reversible body geometry without changing the target rest rig.
 
     Width is evaluated from each source group after walking unmapped bones to the
     same mapped ancestor used by bone_casting(). UpperBody2 descendants scale only
     along the target lateral axis. foot1 descendants move away from the center at
     the thigh root and fade at both the pelvis and foot2 ends. Both sides are
     accumulated from one baseline so centerline vertices cannot drift by order.
+    GOH narrow mode keeps pelvis/spacing neutral and uses a separate safe leg
+    width-led radius field with proportional depth follow; close garments
+    follow that skin displacement, not their own legacy radial expansion.
     """
+    operation_scene = _scene_for_objects(mesh, src, tgt)
+    safe_leg_radius = _goh_preserve_narrow_lower_body(operation_scene)
+    if mesh is not None:
+        _assert_goh_lower_body_current(mesh, operation_scene)
     migration_version = 4
-    version = 6
-    ik_enabled = _goh_ik_updown_enabled()
-    ik_factor = _goh_ik_updown_multiplier() if ik_enabled else 1.0
-    foot_factor = _goh_foot1_spacing()
-    thigh_factor = _goh_thigh_width()
-    calf_factor = _goh_calf_width()
-    hip_thick = _goh_hip_thickness()
-    thigh_thick = _goh_thigh_thickness()
-    calf_thick = _goh_calf_thickness()
+    # 10 = garments now follow the upper-body sliders by their measured fit.
+    standard = detect_source_mode(src=src, tgt=tgt) == 'mmd' if src else False
+    # v13/v11 restrict lower-body clothing follow to its anatomical region.
+    from . import goh_clothing_geometry, goh_leg_thickness
+    tight_lower_follow = safe_leg_radius or goh_clothing_geometry.enabled(
+        detect_source_mode(src=src, tgt=tgt) if src else '',
+        _goh_route_from_scene(scene=operation_scene))
+    version = (goh_leg_thickness.BODY_CURVE_VERSION if safe_leg_radius else
+               13 if standard else
+               goh_clothing_geometry.BODY_CURVE_VERSION if tight_lower_follow else 11)
+    torso_settings = (_standard_mmd_torso_settings(operation_scene)
+                      if standard else {})
+    torso_signature = json.dumps(torso_settings, sort_keys=True)
+    ik_enabled = _goh_ik_updown_enabled(operation_scene)
+    ik_factor = (_goh_ik_updown_multiplier(operation_scene)
+                 if ik_enabled else 1.0)
+    foot_factor = _goh_foot1_spacing(operation_scene)
+    thigh_factor = _goh_thigh_width(operation_scene)
+    calf_factor = _goh_calf_width(operation_scene)
+    # Once standard MMD leg pivots are narrowed in the skeleton pass, the
+    # historical 1.06/1.04 defaults would widen the frozen mesh a second time.
+    # Keep custom panel values active, but neutralize only those old defaults.
+    if (src is not None and src.get('mowas2_standard_mmd_leg_anchor')
+            and detect_source_mode(src=src, tgt=tgt) == 'mmd'):
+        if abs(foot_factor - 1.06) <= 1e-6:
+            foot_factor = 1.0
+        if abs(thigh_factor - 1.04) <= 1e-6:
+            thigh_factor = 1.0
+        if abs(calf_factor - 1.03) <= 1e-6:
+            calf_factor = 1.0
+    hip_thick = _goh_hip_thickness(operation_scene)
+    thigh_thick = _goh_thigh_thickness(operation_scene)
+    calf_thick = _goh_calf_thickness(operation_scene)
     if mesh is None or src is None or tgt is None or mesh.type != 'MESH':
         return {'changed': 0, 'skipped': 'missing mesh/source/target'}
 
@@ -5788,7 +8251,10 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
             and legacy_version < migration_version):
         return {'changed': 0, 'skipped': 'v132 body preview requires re-align'}
     stored_version = int(mesh.get('mowas2_body_curve_version', 0))
+    if standard and 0 < stored_version < version:
+        _restore_body_curve_arm_contamination(mesh, src, tgt, mirrored)
     if (not force and stored_version >= version
+            and (not standard or mesh.get('mowas2_standard_torso_settings') == torso_signature)
             and bool(mesh.get('mowas2_ik_updown_enabled', False)) == ik_enabled
             and abs(float(mesh.get('mowas2_ik_updown_multiplier', 1.0))
                     - ik_factor) <= 1e-6
@@ -5841,6 +8307,7 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
 
     ik_groups = {}
     arm_block_groups = set()
+    block_limits = {}
     foot_groups = {'l': {}, 'r': {}}
     knee_groups = {'l': {}, 'r': {}}
     ankle_groups = {'l': {}, 'r': {}}
@@ -5853,8 +8320,16 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
         if any(name.startswith(('clavicle', 'hand', 'palm', 'finger'))
                for name in targets):
             arm_block_groups.add(group.index)
+            block_limits[group.index] = (0.25 if standard and all(
+                name.startswith('clavicle') for name in targets) else 1e-7)
+        if standard and targets.get('head', 0.0) > 0.0:
+            arm_block_groups.add(group.index)
+            block_limits[group.index] = 1e-7
         if targets.get('ik_updown', 0.0) > 0.0:
             ik_groups[group.index] = targets['ik_updown']
+        if standard and targets.get('ik_leftright', 0.0) > 0.0:
+            ik_groups[group.index] = max(ik_groups.get(group.index, 0.0),
+                                          targets['ik_leftright'] * 0.7)
         if targets.get('body', 0.0) > 0.0:
             body_groups[group.index] = targets['body']
         for side in ('l', 'r'):
@@ -5870,14 +8345,28 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
     if not ik_groups and not foot_groups['l'] and not foot_groups['r']:
         return {'changed': 0, 'skipped': 'no body-curve vertex groups'}
 
+    source_regions = {}
+    if standard:
+        for role in ('neck', 'head', 'torso', 'clavicle', 'arm', 'body'):
+            attr = mesh.data.attributes.get('gem2_source_' + role + '_weight')
+            if attr is None:
+                raise RuntimeError('标准 PMX 缺少源身形区域基准，请重新执行步骤3。')
+            source_regions[role] = [v.value for v in attr.data]
+    def source_blocked(index):
+        return (source_regions['neck'][index] >= .99999
+                or source_regions['arm'][index] > 1e-7
+                or source_regions['head'][index] >= .99999)
     ik_vertices = {
         vertex.index for vertex in mesh.data.vertices
         if (any(assignment.group in ik_groups and assignment.weight > 1e-7
                 for assignment in vertex.groups)
             and not any(assignment.group in arm_block_groups
-                        and assignment.weight > 1e-7
+                        and assignment.weight > block_limits.get(assignment.group, 1e-7)
                         for assignment in vertex.groups))
     }
+    if standard:
+        ik_vertices = {v.index for v in mesh.data.vertices
+                       if source_regions['torso'][v.index] > 1e-7 and not source_blocked(v.index)}
     foot_vertices = {
         vertex.index for vertex in mesh.data.vertices
         if any(assignment.group in foot_groups['l']
@@ -5886,17 +8375,64 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
                or assignment.group in knee_groups['r']
                or assignment.group in ankle_groups['l']
                or assignment.group in ankle_groups['r']
-               or assignment.group in body_groups
+               or (assignment.group in body_groups and (
+                   not standard or source_regions['body'][vertex.index] > 1e-7))
                for assignment in vertex.groups)
     }
+    body_verts, follow_verts = _body_curve_layer_vertices(mesh)
+    # Clothing at thigh height can belong to an arm (long gloves/sleeves).
+    # Exclude it by source anatomy, even after casting removed source groups.
+    protected = {v.index for v in mesh.data.vertices
+                 if any(a.group in arm_block_groups
+                        and a.weight > block_limits.get(a.group, 1e-7)
+                        for a in v.groups)}
+    if standard:
+        protected.update(i for i in range(len(mesh.data.vertices))
+                         if source_blocked(i))
+    follow_verts -= protected
+    foot_vertices -= protected
     ik_attribute = mesh.data.attributes.get('gem2_ik_updown_width_base')
     foot_attribute = mesh.data.attributes.get('gem2_foot1_spacing_base')
     restored = 0
     if ik_attribute is not None:
         restored += _restore_point_vectors(mesh, ik_attribute, ik_vertices)
     if foot_attribute is not None:
-        restored += _restore_point_vectors(mesh, foot_attribute, foot_vertices)
-    ik_active = abs(ik_factor - 1.0) > 1e-6
+        # Include garment-only vertices: they can move with zero leg weight.
+        restored += _restore_point_vectors(
+            mesh, foot_attribute, foot_vertices | follow_verts)
+    torso_factor = 1.0
+    torso_auto = 1.0
+    if standard and torso_settings['mode'] != 'OFF':
+        # Sample neutral/restored torso geometry so moving a slider does not
+        # cancel itself via a remeasured, already-enlarged chest.
+        center = (_rest_wpos(tgt, 'foot1l') + _rest_wpos(tgt, 'foot1r')) * 0.5
+        waist_z = _rest_wpos(tgt, 'body').z
+        top_z = min(_rest_wpos(tgt, 'hand1l').z, _rest_wpos(tgt, 'hand1r').z)
+        span = max(top_z - waist_z, 1e-4)
+        hip_samples, chest_samples = [], []
+        for vertex in mesh.data.vertices:
+            weights = {g.group: g.weight for g in vertex.groups}
+            if source_blocked(vertex.index):
+                continue
+            point = mesh.matrix_world @ vertex.co
+            radius = ((point.x-center.x)**2 + (point.y-center.y)**2)**0.5
+            u = (point.z-waist_z)/span
+            chest_weight = source_regions['torso'][vertex.index]
+            hip_weight = sum(weights.get(i, 0.0)*w for i,w in body_groups.items())
+            if -.15 <= u <= .25 and hip_weight >= .3:
+                hip_samples.append(radius)
+            if .35 <= u <= .85 and chest_weight >= .3:
+                chest_samples.append(radius)
+        if len(hip_samples) >= 12 and len(chest_samples) >= 12:
+            hip_samples.sort(); chest_samples.sort()
+            hip = hip_samples[int(.8*(len(hip_samples)-1))]
+            chest = chest_samples[int(.8*(len(chest_samples)-1))]
+            ratio = hip / max(chest, 1e-4)
+            if ratio > 1.05:
+                torso_auto = min(1.20, ratio)
+        torso_factor = torso_settings['bulk'] * (
+            torso_auto if torso_settings['mode'] == 'AUTO' else 1.0)
+    ik_active = abs(ik_factor - 1.0) > 1e-6 or abs(torso_factor - 1.0) > 1e-6
     foot_active = (abs(foot_factor - 1.0) > 1e-6
                    or abs(thigh_factor - 1.0) > 1e-6
                    or abs(calf_factor - 1.0) > 1e-6
@@ -5911,7 +8447,7 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
             mesh, 'gem2_foot1_spacing_base')
 
     def world_head(name):
-        return (tgt.matrix_world @ tgt.pose.bones[name].matrix).translation
+        return _rest_wpos(tgt, name)
 
     left = world_head('foot1l')
     right = world_head('foot1r')
@@ -5921,6 +8457,13 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
         return {'changed': 0, 'skipped': 'zero foot1 span'}
     lateral.normalize()
     center = (left + right) * 0.5
+    torso_center = _standard_mmd_torso_center(tgt) if standard else center
+    neck_fade_start = neck_fade_end = None
+    if standard and all(n in src.pose.bones for n in ('Neck', 'Head')):
+        neck_z = _pose_head_world(src, 'Neck').z
+        neck_length = max(.25, abs(_pose_head_world(src, 'Head').z - neck_z))
+        neck_fade_end = neck_z - .5 * neck_length
+        neck_fade_start = neck_fade_end - neck_length
     mesh_world = mesh.matrix_world
     world_to_local = mesh_world.inverted_safe().to_3x3()
     foot_geometry = {}
@@ -5955,8 +8498,11 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
         radial.z = 0.0
         return t, origin, axis, radial
 
+    # Per-garment upper-body follow strength (tight = same as skin).
+    cloth_gain = _cloth_follow_gain(mesh) if ik_active and follow_verts else {}
+    radius_source = (foot_vertices & body_verts) if body_verts else foot_vertices
     radius_bins = {'l': {}, 'r': {}}
-    for index in foot_vertices:
+    for index in radius_source:
         point = mesh_world @ mesh.data.vertices[index].co
         signed = (point - center).dot(lateral)
         side = 'l' if signed >= 0.0 else 'r'
@@ -6012,7 +8558,22 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
     ik_changed = set()
     foot_changed = set()
     maximum_move = 0.0
-    union_vertices = ik_vertices | foot_vertices
+    union_vertices = ik_vertices | foot_vertices | follow_verts
+    lower_displacements = {}
+    clothing_plan = {'matches': []}
+    if tight_lower_follow and foot_active:
+        # Match the pre-slider skin field. Fitted crotches must not use the
+        # loose-skirt inward expansion. Upper-body and arm passes stay intact.
+        clothing_plan = goh_clothing_geometry.build_plan(
+            mesh, body_verts & (foot_vertices | ik_vertices), follow_verts,
+            protected, _cloth_follow_gain(mesh),
+            min(_rest_wpos(tgt, 'foot3l' if safe_leg_radius else 'foot2l').z,
+                _rest_wpos(tgt, 'foot3r' if safe_leg_radius else 'foot2r').z),
+            body_z + 0.5 * max(g['thigh_len'] for g in foot_geometry.values()))
+        if safe_leg_radius:
+            clothing_plan = goh_leg_thickness.protect_clothing_plan(
+                mesh, clothing_plan, foot_geometry, center, lateral,
+                (left - right).length * 0.5)
     for index in union_vertices:
         vertex = mesh.data.vertices[index]
         point_world = mesh_world @ vertex.co
@@ -6025,7 +8586,7 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
         body_weight = 0.0
         for assignment in vertex.groups:
             if (assignment.group in arm_block_groups
-                    and assignment.weight > 1e-7):
+                    and assignment.weight > block_limits.get(assignment.group, 1e-7)):
                 arm_blocked = True
             ik_weight += (assignment.weight
                           * ik_groups.get(assignment.group, 0.0))
@@ -6041,14 +8602,67 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
                 ankle_weights[side] += (
                     assignment.weight
                     * ankle_groups[side].get(assignment.group, 0.0))
+        follow = index in follow_verts
+        if standard:
+            ik_weight = source_regions['torso'][index]
+            # A binary neck/clavicle cutoff leaves a visible collar ring when
+            # adjacent chest vertices receive the user's width/bulk settings.
+            # Fade mixed weights continuously; full neck/head and arms stay fixed.
+            collar_share = min(1.0, source_regions['neck'][index]
+                               + source_regions['head'][index]
+                               + source_regions['clavicle'][index])
+            ik_weight *= 1.0 - _smoothstep01(collar_share)
+            # Shoulder reweighting can peel armpit mass to body. That must
+            # never turn upper torso vertices into hip-slider candidates.
+            body_weight = source_regions['body'][index]
+            arm_blocked = source_blocked(index)
+            if neck_fade_end is not None:
+                ik_weight *= 1.0 - _smoothstep01(
+                    (point_world.z - neck_fade_start) / (neck_fade_end - neck_fade_start))
         if ik_active and ik_weight > 1e-7 and not arm_blocked:
-            signed_width = (point_world - center).dot(lateral)
-            contribution = (lateral * signed_width * (ik_factor - 1.0)
-                            * min(1.0, ik_weight))
-            delta_world += contribution
-            if contribution.length > 1e-9:
-                ik_changed.add(index)
-        if foot_active:
+            # Garments ride the torso slider by their measured fit: a tight
+            # top expands by exactly the skin factor, a coat keeps most of its
+            # own flare, and skipped shells (wings/capes/sleeves) stay put.
+            # The vertex's own ik_updown weight already keeps skirts and
+            # trousers out of this pass.
+            gain = cloth_gain.get(index, 0.0) if follow else 1.0
+            if gain > 1e-6:
+                signed_width = (point_world - torso_center).dot(lateral)
+                contribution = (lateral * signed_width * (ik_factor * torso_factor - 1.0)
+                                * min(1.0, ik_weight) * gain)
+                if standard:
+                    # Thickness uses the same baseline/selection as width;
+                    # neither pass can restore away the other one's slider.
+                    depth = point_world - torso_center - lateral * signed_width
+                    depth.z = 0.0
+                    contribution += (depth * (torso_factor - 1.0)
+                                     * min(1.0, ik_weight) * gain)
+                delta_world += contribution
+                if contribution.length > 1e-9:
+                    ik_changed.add(index)
+        upper_delta = delta_world.copy() if tight_lower_follow else None
+        if safe_leg_radius and foot_active and index not in protected:
+            # Only skin uses the analytic leg field. Fitted underwear/tights/
+            # socks receive the matched skin delta below; unmatched/loose
+            # layers are kept rather than expanded across the crotch.
+            if not follow and (not body_verts or index in body_verts):
+                signed = (point_world - center).dot(lateral)
+                side = 'l' if signed >= 0.0 else 'r'
+                if side in foot_geometry:
+                    leg_weight = (foot_weights[side] + knee_weights[side]
+                                  + ankle_weights[side] + body_weight)
+                    # Source pelvis/thigh blends must not make proximal thigh
+                    # shape adjustment patchy. The spatial field covers the
+                    # whole hip-to-knee segment, with an independent central
+                    # groin lock; bone-casting weights themselves stay intact.
+                    contribution = goh_leg_thickness.displacement(
+                        point_world, foot_geometry[side], center, lateral,
+                        (left - right).length * 0.5, leg_weight,
+                        thigh_thick, calf_thick)
+                    if contribution.length > 1e-9:
+                        delta_world += contribution
+                        foot_changed.add(index)
+        elif foot_active and index not in protected:
             signed = (point_world - center).dot(lateral)
             side = 'l' if signed >= 0.0 else 'r'
             if side in foot_geometry:
@@ -6063,6 +8677,11 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
                 t = t_th if t_th <= 1.02 else t_cf
                 if pair <= 0.05 and body_weight > 0.08:
                     t = min(t, -0.15)
+                # Clothing/skirt on the lower body follows the sliders even
+                # when bone weights are weak. Do not drag sleeves/wings:
+                # only hip→calf parameter range.
+                if follow and -0.30 <= t <= 1.80:
+                    influence = max(influence, 0.92)
                 w_hip = 1.0 - _smoothstep01((t + 0.05) / 0.42)
                 w_calf = _smoothstep01((t - 0.82) / 0.50)
                 w_thigh = max(0.0, 1.0 - w_hip - w_calf)
@@ -6079,10 +8698,13 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
                         + calf_thick * w_calf)
                 if influence > 1e-7 and abs(f_out - 1.0) > 1e-6:
                     lat_fade = 1.0
-                    if body_weight > 0.08 and pair <= 0.20:
+                    if (not follow and body_weight > 0.08
+                            and pair <= 0.20):
                         lat_fade = _smoothstep01((abs(signed) - 0.45) / 0.50)
-                    # Inner crotch / tights / groin stay put.
-                    crotch_fade = _smoothstep01((abs(signed) - 0.90) / 0.95)
+                    # Inner crotch / tights / groin stay put on SKIN only.
+                    # Applying this fade to a skirt hem tears the inner rim.
+                    crotch_fade = 1.0 if follow else _smoothstep01(
+                        (abs(signed) - 0.90) / 0.95)
                     # Do not carry calf outward onto the foot; that made a
                     # wider stump at the ankle junction.
                     ankle_out_fade = 1.0 - _smoothstep01((t - 1.48) / 0.50)
@@ -6100,20 +8722,31 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
                     r_ref = (region_peak[side]['hip'] * w_hip
                              + region_peak[side]['thigh'] * w_thigh
                              + region_peak[side]['calf'] * w_calf)
-                    shape = max(0.28, min(1.0, r_loc / max(r_ref, 1e-6)))
-                    crotch_fade = _smoothstep01((abs(signed) - 0.90) / 0.95)
+                    # Skirt/clothes already have their own flare. Multiplying
+                    # by r_loc/r_ref exaggerates existing hem wobble into a
+                    # sawtooth. Use uniform slider scale on clothing.
+                    if follow:
+                        shape = 1.0
+                    else:
+                        shape = max(0.28, min(1.0, r_loc / max(r_ref, 1e-6)))
+                    crotch_fade = 1.0 if follow else _smoothstep01(
+                        (abs(signed) - 0.90) / 0.95)
                     thick = 1.0 + ((f_th - 1.0) * influence
                                    * ankle_fade * shape * crotch_fade)
-                    # Only expand away from the midline so the inner thigh
-                    # and groin do not puff inward.
-                    outward = lateral if signed >= 0.0 else -lateral
-                    inward = max(0.0, -radial.dot(outward))
-                    radial = radial + outward * inward
+                    # Skin: only expand away from the midline so the inner
+                    # thigh does not puff into the groin. Clothing keeps the
+                    # full radial so inner/outer skirt hem stay together.
+                    if not follow:
+                        outward = lateral if signed >= 0.0 else -lateral
+                        inward = max(0.0, -radial.dot(outward))
+                        radial = radial + outward * inward
                     contribution = radial * (thick - 1.0)
                     contribution.z = 0.0
                     if contribution.length > 1e-9:
                         delta_world += contribution
                         foot_changed.add(index)
+        if tight_lower_follow:
+            lower_displacements[index] = delta_world - upper_delta
         delta_local = world_to_local @ delta_world
         if delta_local.length <= 1e-9:
             continue
@@ -6121,6 +8754,13 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
         changed_vertices.add(index)
         maximum_move = max(maximum_move, delta_local.length)
 
+    clothing_result = None
+    if tight_lower_follow:
+        clothing_result = goh_clothing_geometry.apply_plan(
+            mesh, clothing_plan, lower_displacements)
+        changed_vertices.update(clothing_result.pop('changed_indices'))
+        maximum_move = max(maximum_move, clothing_result['maximum_correction'])
+        mesh['gem2_goh_tight_lower_clothing_version'] = goh_clothing_geometry.VERSION
     if changed_vertices or restored:
         mesh.data.update()
         bpy.context.view_layer.update()
@@ -6141,6 +8781,18 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
         'maximum_move': round(float(maximum_move), 7),
         'mirrored_source': bool(mirrored),
     }
+    if _goh_preserve_narrow_lower_body(operation_scene):
+        details['lower_body_policy'] = _goh_lower_body_policy(operation_scene)
+        details['safe_leg_radius_version'] = goh_leg_thickness.VERSION
+        details['safe_leg_radius_depth_follow_ratio'] = goh_leg_thickness.DEPTH_FOLLOW_RATIO
+        details['safe_leg_radius_thigh_full_range'] = [goh_leg_thickness.ROOT_FULL,
+                                                     goh_leg_thickness.THIGH_TO_CALF_START]
+        details['safe_leg_radius_weight_policy'] = 'leg_plus_pelvis_membership_spatial_groin_lock'
+    if clothing_result is not None:
+        details['tight_lower_clothing'] = clothing_result
+        if safe_leg_radius:
+            clothing_result['groin_ankle_protected_matches'] = clothing_plan.get(
+                'groin_ankle_protected_matches', 0)
     mesh['mowas2_body_curve_version'] = version
     mesh['mowas2_shoulder_geometry_version'] = migration_version
     mesh['mowas2_shoulder_scale'] = 1.0
@@ -6152,6 +8804,9 @@ def goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored=False, force=False):
     mesh['mowas2_hip_thickness'] = float(hip_thick)
     mesh['mowas2_thigh_thickness'] = float(thigh_thick)
     mesh['mowas2_calf_thickness'] = float(calf_thick)
+    if standard:
+        details.update(torso_mode=torso_settings['mode'], torso_auto=torso_auto, torso_factor=torso_factor)
+        mesh['mowas2_standard_torso_settings'] = torso_signature
     mesh['mowas2_body_curve_details'] = json.dumps(details, sort_keys=True)
     mesh['mowas2_shoulder_geometry_details'] = mesh['mowas2_body_curve_details']
     print('[body] ik %.3f hip %.3f thigh %.3f calf %.3f: %d verts, max %.6f'
@@ -6166,6 +8821,181 @@ def goh_adjust_shoulder_geometry(mesh, src, tgt, mirrored=False, force=False):
     return goh_adjust_body_curve_geometry(mesh, src, tgt, mirrored, force)
 
 
+def goh_adjust_upper_body_xy_thickness(mesh, src, tgt, mirrored=False,
+                                       force=False):
+    """Thicken torso, neck and head in world XY to match hip bulk.
+
+    GFA's KK branch skips the GF2 root/width scale (it would also enlarge
+    the feet) and instead records PerStep^0.5 for an optional ik_updown
+    XY pass. This always-on freeze pass does that for the whole upper
+    column, including Head/Neck, without changing Z.
+    """
+    if src is not None and detect_source_mode(src=src, tgt=tgt) == 'mmd':
+        return {'changed': 0, 'skipped': 'standard torso handled by body sliders'}
+    version = UPPER_BODY_XY_THICK_VERSION
+    if mesh is None or tgt is None or mesh.type != 'MESH':
+        return {'changed': 0, 'skipped': 'missing mesh/target'}
+    stored = int(mesh.get('mowas2_upper_xy_thick_version', 0))
+    if not force and stored >= version:
+        return {'changed': 0, 'skipped': 'already adjusted'}
+    if 'body' not in tgt.data.bones:
+        return {'changed': 0, 'skipped': 'missing body bone'}
+
+    direct_targets = set(TGT_VG_ORDER)
+
+    def eventual_targets(group_name):
+        if group_name in direct_targets:
+            return {group_name: 1.0}
+        if src is None:
+            return {}
+        bone = src.data.bones.get(group_name)
+        while bone is not None:
+            canonical = resolve_pmx_bone(bone.name) or bone.name
+            mapping = GFA_TO_GEM2_TARGET.get(canonical)
+            if mapping:
+                return {name: float(weight) for name, weight in mapping}
+            bone = bone.parent
+        canonical = resolve_pmx_bone(group_name) or group_name
+        mapping = GFA_TO_GEM2_TARGET.get(canonical)
+        return ({name: float(weight) for name, weight in mapping}
+                if mapping else {})
+
+    upper_ids = {}
+    hip_ids = {}
+    arm_ids = set()
+    for group in mesh.vertex_groups:
+        targets = eventual_targets(group.name)
+        if any(name.startswith(('hand', 'palm', 'finger'))
+               for name in targets):
+            arm_ids.add(group.index)
+        if targets.get('head', 0.0) > 0.0 or targets.get('ik_updown', 0.0) > 0.0:
+            upper_ids[group.index] = max(targets.get('head', 0.0),
+                                         targets.get('ik_updown', 0.0),
+                                         upper_ids.get(group.index, 0.0))
+        if targets.get('body', 0.0) > 0.0:
+            upper_ids[group.index] = max(targets.get('body', 0.0) * 0.55,
+                                         upper_ids.get(group.index, 0.0))
+            hip_ids[group.index] = max(targets.get('body', 0.0),
+                                       hip_ids.get(group.index, 0.0))
+        if targets.get('ik_leftright', 0.0) > 0.0:
+            upper_ids[group.index] = max(targets.get('ik_leftright', 0.0) * 0.70,
+                                         upper_ids.get(group.index, 0.0))
+        if targets.get('clavicle_left', 0.0) > 0.0 or targets.get(
+                'clavicle_right', 0.0) > 0.0:
+            upper_ids[group.index] = max(
+                0.35 * max(targets.get('clavicle_left', 0.0),
+                           targets.get('clavicle_right', 0.0)),
+                upper_ids.get(group.index, 0.0))
+        for name, weight in targets.items():
+            if name.startswith('foot1') and weight > 0.0:
+                hip_ids[group.index] = max(hip_ids.get(group.index, 0.0),
+                                           float(weight))
+    if not upper_ids:
+        return {'changed': 0, 'skipped': 'no upper-body groups'}
+
+    mesh_world = mesh.matrix_world
+    body_xy = (_rest_wpos(tgt, 'body').x, _rest_wpos(tgt, 'body').y)
+    hip_r = []
+    chest_r = []
+    for vertex in mesh.data.vertices:
+        weights = {item.group: float(item.weight) for item in vertex.groups}
+        if any(weights.get(i, 0.0) >= 0.35 for i in arm_ids):
+            continue
+        world = mesh_world @ vertex.co
+        radius = math.sqrt((world.x - body_xy[0]) ** 2
+                           + (world.y - body_xy[1]) ** 2)
+        hip_w = sum(weights.get(i, 0.0) * hip_ids[i] for i in hip_ids)
+        up_w = sum(weights.get(i, 0.0) * upper_ids[i] for i in upper_ids)
+        if hip_w >= 0.30 and 14.5 <= world.z <= 22.5 and radius >= 0.45:
+            hip_r.append(radius)
+        if up_w >= 0.30 and 24.0 <= world.z <= 30.5 and radius >= 0.35:
+            chest_r.append(radius)
+
+    def p80(values):
+        if len(values) < 12:
+            return None
+        values = sorted(values)
+        return values[int((len(values) - 1) * 0.80)]
+
+    hip = p80(hip_r)
+    chest = p80(chest_r)
+    auto = 1.0
+    if hip is not None and chest is not None and chest > 1e-4:
+        auto = hip / chest
+    gfa_base = 1.0
+    if src is not None:
+        try:
+            gfa_base = float(src.get('goh_ik_updown_scale_factor', 1.0) or 1.0)
+        except (TypeError, ValueError):
+            gfa_base = 1.0
+    if gfa_base > 1.02:
+        auto = max(auto, 1.0 + (gfa_base - 1.0) * 0.50)
+    factor = max(UPPER_BODY_XY_THICK_MIN,
+                 min(UPPER_BODY_XY_THICK_MAX, auto))
+    attribute = mesh.data.attributes.get('gem2_upper_xy_thick_base')
+    restored = (_restore_point_vectors(
+        mesh, attribute, set(range(len(mesh.data.vertices))))
+                if attribute is not None else 0)
+    if abs(factor - 1.0) <= 1e-4:
+        mesh['mowas2_upper_xy_thick_version'] = version
+        mesh['mowas2_upper_xy_thick_factor'] = 1.0
+        print('[upper-xy] factor 1.000 (already matches hip), skip')
+        return {'changed': 0, 'restored': restored, 'factor': 1.0}
+    if attribute is None:
+        attribute = _ensure_point_vector_attribute(
+            mesh, 'gem2_upper_xy_thick_base')
+
+    world_to_local = mesh_world.inverted_safe().to_3x3()
+    changed = 0
+    maximum = 0.0
+    for vertex in mesh.data.vertices:
+        weights = {item.group: float(item.weight) for item in vertex.groups}
+        if any(weights.get(i, 0.0) >= 0.40 for i in arm_ids):
+            continue
+        strength = sum(weights.get(i, 0.0) * upper_ids[i] for i in upper_ids)
+        if strength < 0.12:
+            continue
+        world = mesh_world @ vertex.co
+        # Fade out toward the hips so the already-thick legs stay put.
+        fade_hip = _smoothstep01((world.z - 18.5) / 4.0)
+        strength = min(1.0, strength) * fade_hip
+        if strength < 1e-4:
+            continue
+        dx = world.x - body_xy[0]
+        dy = world.y - body_xy[1]
+        delta_world = Vector((dx * (factor - 1.0) * strength,
+                              dy * (factor - 1.0) * strength,
+                              0.0))
+        local = world_to_local @ delta_world
+        if local.length <= 1e-9:
+            continue
+        vertex.co += local
+        changed += 1
+        maximum = max(maximum, local.length)
+
+    if changed or restored:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    details = {
+        'mode': 'upper_body_xy_thick_v1',
+        'factor': round(float(factor), 6),
+        'auto': round(float(auto), 6),
+        'hip_p80': None if hip is None else round(float(hip), 6),
+        'chest_p80': None if chest is None else round(float(chest), 6),
+        'gfa_ik_base': round(float(gfa_base), 6),
+        'vertices': int(changed),
+        'restored': int(restored),
+        'maximum_move': round(float(maximum), 6),
+    }
+    mesh['mowas2_upper_xy_thick_version'] = version
+    mesh['mowas2_upper_xy_thick_factor'] = float(factor)
+    mesh['mowas2_upper_xy_thick_details'] = json.dumps(details, sort_keys=True)
+    print('[upper-xy] factor %.3f (hip/chest auto %.3f, GFA base %.3f): '
+          '%d verts, max %.4f'
+          % (factor, auto, gfa_base, changed, maximum))
+    return {'changed': changed, 'restored': restored, 'details': details}
+
+
 def goh_smooth_ankle_junction(mesh, tgt, force=False):
     """Blend calf XY radius into the foot so the ankle is not a wide step.
 
@@ -6176,6 +9006,7 @@ def goh_smooth_ankle_junction(mesh, tgt, force=False):
     version = 5
     if mesh is None or tgt is None or mesh.type != 'MESH':
         return {'changed': 0, 'reason': 'missing mesh/target'}
+    operation_scene = _scene_for_objects(mesh, tgt)
     if not force and int(mesh.get('mowas2_ankle_smooth_version', 0)) >= version:
         return {'changed': 0, 'reason': 'already applied'}
     required = ('foot2l', 'foot2r', 'foot3l', 'foot3r')
@@ -6194,7 +9025,8 @@ def goh_smooth_ankle_junction(mesh, tgt, force=False):
             resolve_pmx_bone = None
             GFA_TO_GEM2_TARGET = {}
         # Walk the source bone chain when present so KK cf_s_leg* count.
-        for obj in bpy.context.scene.objects:
+        for obj in (operation_scene.objects
+                    if operation_scene is not None else ()):
             if obj.type == 'ARMATURE' and group_name in obj.data.bones:
                 src = obj
                 bone = obj.data.bones.get(group_name)
@@ -6259,7 +9091,8 @@ def goh_adjust_arm_inset_geometry(mesh, src, tgt, mirrored=False, force=False):
     weight. Target rest bones and animation pivots are never edited.
     """
     version = 1
-    factor = _goh_arm_span_scale()
+    operation_scene = _scene_for_objects(mesh, src, tgt)
+    factor = _goh_arm_span_scale(operation_scene)
     if mesh is None or src is None or tgt is None or mesh.type != 'MESH':
         return {'changed': 0, 'skipped': 'missing mesh/source/target'}
     stored_version = int(mesh.get('mowas2_arm_inset_version', 0))
@@ -6333,7 +9166,7 @@ def goh_adjust_arm_inset_geometry(mesh, src, tgt, mirrored=False, force=False):
         attribute = _ensure_point_vector_attribute(mesh, 'gem2_arm_inset_base')
 
     def world_head(name):
-        return (tgt.matrix_world @ tgt.pose.bones[name].matrix).translation
+        return _rest_wpos(tgt, name)
 
     left = world_head('hand1l')
     right = world_head('hand1r')
@@ -6403,10 +9236,18 @@ def goh_adjust_arm_inset_geometry(mesh, src, tgt, mirrored=False, force=False):
             'details': details}
 
 
-def _goh_arm_thickness():
+def _goh_upper_arm_thickness(scene=None):
+    """Additional radial factor for the upper arm; independent of forearm/hand."""
+    scene = scene or bpy.context.scene
+    props = getattr(scene, 'mowas2_props', None)
+    return max(0.20, min(5.0, float(getattr(
+        props, 'goh_upper_arm_thickness', 1.0))))
+
+
+def _goh_arm_thickness(scene=None):
     """Radial arm-thickness factor. 1.0 = unchanged; >1 thicker, <1 thinner."""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props, 'goh_arm_thickness', 1.0))
             return max(0.20, min(5.0, value))
@@ -6415,26 +9256,66 @@ def _goh_arm_thickness():
     return 1.0
 
 
-def goh_adjust_arm_thickness_geometry(mesh, src, tgt, mirrored=False,
-                                      force=False):
-    """Reversible radial thicken of upper arm + forearm; palms stay put.
+def _goh_hand_thickness(scene=None):
+    """Independent radial palm/finger factor; never inherits the arm slider."""
+    scene = scene or bpy.context.scene
+    props = getattr(scene, 'mowas2_props', None)
+    return max(0.20, min(5.0, float(getattr(
+        props, 'goh_hand_thickness', 1.0))))
 
-    Vertices weighted to hand1/hand2/hand_rot1 are scaled around the GOH arm
-    bone axis. Shoulder and wrist ends fade so the chest and hands do not
-    balloon. Target rest bones are never edited.
+
+@_readable_mesh_export
+def goh_adjust_arm_thickness_geometry(mesh, src, tgt, mirrored=False,
+                                      force=False, *, continuous_hs2=False):
+    """Reversible radial adjustment with independent arm and hand factors.
+
+    The optional upper-arm factor multiplies the arm factor only between
+    shoulder and elbow, fading at both joints. The hand factor is absolute,
+    not a multiplier of the arm factor. Anatomical weights blend the two
+    factors at the wrist, including after binding and top-two reduction.
+    Each region uses its own bone axis:
+
+    * hand1 → hand2          upper arm
+    * hand2 → hand_rot1      forearm + wrist cuff
+    * hand_rot1 → palm3      palm / fingers
+
+    Shoulder root still fades so the chest does not balloon. Wrist is an
+    interior joint now, so it is NOT faded. Target rest bones stay put.
+    v5 clavicle/shoulder follow is reverted.
     """
-    version = 1
-    factor = _goh_arm_thickness()
+    continuous_hs2 = continuous_hs2 or bool(
+        mesh is not None and str(mesh.get('mowas2_source_mode','')) == 'hs2')
+    source_mode = (str(mesh.get('mowas2_source_mode', ''))
+                   if mesh is not None and mesh.get('mowas2_source_mode') else
+                   (detect_source_mode(src=src, tgt=tgt) if src else ''))
+    source_profile = continuous_hs2 or source_mode in {'mmd', 'kk'}
+    recover_segments = source_mode == 'mmd' and not continuous_hs2
+    version = 15 if recover_segments else (14 if continuous_hs2 else (13 if source_profile else 8))
+    operation_scene = _scene_for_objects(mesh, src, tgt)
+    factor = _goh_arm_thickness(operation_scene)
+    hand_factor = _goh_hand_thickness(operation_scene)
+    upper_factor = _goh_upper_arm_thickness(operation_scene)
     if mesh is None or src is None or tgt is None or mesh.type != 'MESH':
         return {'changed': 0, 'skipped': 'missing mesh/source/target'}
     stored_version = int(mesh.get('mowas2_arm_thickness_version', 0))
     stored_factor = float(mesh.get('mowas2_arm_thickness', 1.0))
+    stored_upper = float(mesh.get('mowas2_upper_arm_thickness', 1.0))
+    stored_include_hands = bool(mesh.get(
+        'mowas2_arm_thickness_include_hands', stored_version != 11))
+    stored_hand = float(mesh.get('mowas2_hand_thickness',
+                                 stored_factor if stored_include_hands else 1.0))
     if (not force and stored_version >= version
-            and abs(stored_factor - factor) <= 1e-6):
-        return {'changed': 0, 'skipped': 'already adjusted'}
+            and abs(stored_factor - factor) <= 1e-6
+            and abs(stored_hand - hand_factor) <= 1e-6
+            and abs(stored_upper - upper_factor) <= 1e-6):
+        result = {'changed': 0, 'skipped': 'already adjusted'}
+        if recover_segments:
+            result['warnings'] = json.loads(mesh.get(
+                'mowas2_arm_thickness_details', '{}')).get('warnings', [])
+        return result
     required = ('hand1l', 'hand1r', 'hand2l', 'hand2r',
                 'hand_rot1l', 'hand_rot1r')
-    if not all(name in tgt.data.bones for name in required):
+    if not recover_segments and not all(name in tgt.data.bones for name in required):
         return {'changed': 0, 'skipped': 'missing target arm bones'}
 
     direct_targets = set(TGT_VG_ORDER)
@@ -6445,6 +9326,8 @@ def goh_adjust_arm_thickness_geometry(mesh, src, tgt, mirrored=False,
         bone = src.data.bones.get(group_name)
         while bone is not None:
             canonical = resolve_pmx_bone(bone.name) or bone.name
+            if source_profile and canonical in {'HandTwist_L', 'HandTwist_R'}:
+                return {'hand2' + canonical[-1].lower(): 1.0}
             mapping = GFA_TO_GEM2_TARGET.get(canonical)
             if mapping:
                 return {name: float(weight) for name, weight in mapping}
@@ -6465,16 +9348,13 @@ def goh_adjust_arm_thickness_geometry(mesh, src, tgt, mirrored=False,
 
     upper_ids = {'l': {}, 'r': {}}
     fore_ids = {'l': {}, 'r': {}}
-    palm_ids = set()
+    palm_ids = {'l': {}, 'r': {}}
     for group in mesh.vertex_groups:
         raw = eventual_targets(group.name)
         targets = (raw if group.name in direct_targets else
                    {mirrored_target(name): weight
                     for name, weight in raw.items()})
         for name, weight in targets.items():
-            if name.startswith(('palm', 'finger')) or name.startswith('hand3'):
-                palm_ids.add(group.index)
-                continue
             side = ('l' if name.endswith('l') else
                     ('r' if name.endswith('r') else None))
             if side is None or weight <= 0.0:
@@ -6483,40 +9363,128 @@ def goh_adjust_arm_thickness_geometry(mesh, src, tgt, mirrored=False,
                 upper_ids[side][group.index] = max(
                     upper_ids[side].get(group.index, 0.0), weight)
             elif name.startswith(('hand2', 'hand_rot1')):
+                # Wrist cuff stays on the forearm axis so it matches the arm.
                 fore_ids[side][group.index] = max(
                     fore_ids[side].get(group.index, 0.0), weight)
+            elif (name.startswith(('palm', 'finger'))
+                  or name.startswith('hand3')):
+                palm_ids[side][group.index] = max(
+                    palm_ids[side].get(group.index, 0.0), weight)
 
     def world_head(name):
         return tgt.matrix_world @ tgt.data.bones[name].head_local
 
-    segments = {}
-    for side in ('l', 'r'):
-        h1 = world_head('hand1' + side)
-        h2 = world_head('hand2' + side)
-        hr = world_head('hand_rot1' + side)
-        upper = h2 - h1
-        fore = hr - h2
-        segments[side] = {
-            'upper_o': h1, 'upper_a': upper.normalized(),
-            'upper_l': upper.length,
-            'fore_o': h2, 'fore_a': (fore.normalized()
-                                     if fore.length > 1e-6 else upper.normalized()),
-            'fore_l': max(fore.length, 1e-6),
-        }
+    def world_tail(name):
+        return tgt.matrix_world @ tgt.data.bones[name].tail_local
 
-    candidates = {
-        vertex.index for vertex in mesh.data.vertices
-        if any((assignment.group in upper_ids['l']
-                or assignment.group in upper_ids['r']
-                or assignment.group in fore_ids['l']
-                or assignment.group in fore_ids['r'])
-               and assignment.group not in palm_ids
-               for assignment in vertex.groups)
-    }
+    warnings = []
+    if recover_segments:
+        from .standard_arm_skinning import thickness_segments
+        segments, warnings = thickness_segments(mesh, tgt)
+        props = getattr(operation_scene, 'mowas2_props', None)
+        for message in warnings:
+            print('[arm-thick] WARNING:', message)
+            if props is not None and message not in props.report:
+                props.report += '\nWARNING: ' + message
+    else:
+        frozen_frames = json.loads(mesh.get('mowas2_frozen_arm_geometry_frame', '{}')) if source_profile else {}
+        if source_profile and set(frozen_frames) != {'l', 'r'}:
+            raise RuntimeError('PMX 缺少冻结臂轴基准，请重新执行步骤3。')
+        segments = {}
+        for side in ('l', 'r'):
+            h1 = world_head('hand1' + side)
+            h2 = world_head('hand2' + side)
+            hr = world_head('hand_rot1' + side)
+            palm_end = hr
+            for hn in ('palm3' + side, 'palm2' + side, 'palm1' + side):
+                if hn in tgt.data.bones:
+                    palm_end = world_tail(hn)
+                    break
+            upper_end = h2
+            if source_profile:
+                frame = frozen_frames[side]
+                h1 = Vector(frame['upper_head'])
+                upper_end = Vector(frame['upper_end'])
+                h2 = Vector(frame['fore_head'])
+                hr = Vector(frame['wrist'])
+                palm_end = Vector(frame['palm_end'])
+            upper = upper_end - h1
+            fore = hr - h2
+            palm = palm_end - hr
+            segments[side] = {
+                'upper_o': h1, 'upper_a': upper.normalized(),
+                'upper_l': upper.length,
+                'fore_o': h2, 'fore_a': (fore.normalized()
+                                         if fore.length > 1e-6 else upper.normalized()),
+                'fore_l': max(fore.length, 1e-6),
+                'palm_o': hr, 'palm_a': (palm.normalized()
+                                         if palm.length > 1e-6 else
+                                         (fore.normalized() if fore.length > 1e-6
+                                          else upper.normalized())),
+                'palm_l': max(palm.length, 1e-6),
+            }
+
+    def in_arm_groups(assignment):
+        gid = assignment.group
+        return (gid in upper_ids['l'] or gid in upper_ids['r']
+                or gid in fore_ids['l'] or gid in fore_ids['r']
+                or gid in palm_ids['l'] or gid in palm_ids['r'])
+
+    # Keep source anatomical influence through casting, shoulder reweighting
+    # and the game's top-two reduction. Bound animation previews then use the
+    # same thickness field as step 3, without changing gloves or fingers.
+    weights_attr = mesh.data.attributes.get('gem2_arm_thickness_weights')
+    side_attr = mesh.data.attributes.get('gem2_arm_thickness_side')
+    if source_profile and (weights_attr is None or side_attr is None):
+        weights_attr = weights_attr or mesh.data.attributes.new(
+            name='gem2_arm_thickness_weights', type='FLOAT_VECTOR', domain='POINT')
+        side_attr = side_attr or mesh.data.attributes.new(
+            name='gem2_arm_thickness_side', type='FLOAT', domain='POINT')
+        for vertex in mesh.data.vertices:
+            weights = [0.0, 0.0, 0.0]
+            scores = {'l': 0.0, 'r': 0.0}
+            for assignment in vertex.groups:
+                for side in ('l', 'r'):
+                    for index, ids in enumerate((upper_ids, fore_ids, palm_ids)):
+                        value = assignment.weight * ids[side].get(assignment.group, 0.0)
+                        weights[index] += value
+                        scores[side] += value
+            weights_attr.data[vertex.index].vector = weights
+            side_attr.data[vertex.index].value = 1.0 if scores['l'] >= scores['r'] else -1.0
+    candidates = ({v.index for v in mesh.data.vertices
+                   if sum(weights_attr.data[v.index].vector) > 1e-8}
+                  if source_profile else
+                  {v.index for v in mesh.data.vertices
+                   if any(in_arm_groups(g) for g in v.groups)})
+    preserved = set()
+    if recover_segments:
+        for index in candidates:
+            side = 'l' if side_attr.data[index].value > 0.0 else 'r'
+            available = segments[side]['available']
+            if any(kind not in available and weights_attr.data[index].vector[component] >= 0.05
+                   for component, kind in enumerate(('upper', 'fore', 'palm'))):
+                preserved.add(index)
+        # Keep the current surface when an influential axis cannot be recovered,
+        # including on repeated slider changes. Do not reset it to an old base.
+        candidates -= preserved
     attribute = mesh.data.attributes.get('gem2_arm_thickness_base')
-    active = abs(factor - 1.0) > 1e-6
-    restored = (_restore_point_vectors(mesh, attribute, candidates)
-                if attribute is not None and force else 0)
+    active = (abs(factor - 1.0) > 1e-6
+              or abs(hand_factor - 1.0) > 1e-6
+              or abs(upper_factor - 1.0) > 1e-6)
+    need_restore = (attribute is not None
+                    and (force or stored_version < version
+                         or abs(stored_factor - factor) > 1e-6
+                         or abs(stored_hand - hand_factor) > 1e-6
+                         or abs(stored_upper - upper_factor) > 1e-6))
+    # Version bump must restore EVERY baseline vertex: v2 moved palms that
+    # are no longer in *candidates*, so a candidate-only restore would
+    # leave the collapsed hand in place.
+    restore_ids = (set(range(len(mesh.data.vertices)))
+                   if (need_restore and stored_version < version)
+                   else candidates)
+    restore_ids -= preserved
+    restored = (_restore_point_vectors(mesh, attribute, restore_ids)
+                if need_restore else 0)
     if attribute is None and active:
         attribute = _ensure_point_vector_attribute(
             mesh, 'gem2_arm_thickness_base')
@@ -6525,57 +9493,77 @@ def goh_adjust_arm_thickness_geometry(mesh, src, tgt, mirrored=False,
     mesh_inv = mesh_world.inverted_safe()
     changed_vertices = set()
     maximum_move = 0.0
-    if active:
+    if active and not continuous_hs2:
         for index in candidates:
             vertex = mesh.data.vertices[index]
-            palm_w = upper_w = fore_w = 0.0
+            upper_w = fore_w = palm_w = 0.0
             side_score = {'l': 0.0, 'r': 0.0}
             for assignment in vertex.groups:
-                if assignment.group in palm_ids:
-                    palm_w += assignment.weight
                 for side in ('l', 'r'):
                     u = upper_ids[side].get(assignment.group, 0.0)
                     f = fore_ids[side].get(assignment.group, 0.0)
+                    p = palm_ids[side].get(assignment.group, 0.0)
                     upper_w += assignment.weight * u
                     fore_w += assignment.weight * f
-                    side_score[side] += assignment.weight * (u + f)
-            if palm_w >= 0.20 or upper_w + fore_w < 0.18:
+                    palm_w += assignment.weight * p
+                    side_score[side] += assignment.weight * (u + f + p)
+            if source_profile:
+                upper_w, fore_w, palm_w = weights_attr.data[index].vector
+                side_score = ({'l': 1.0, 'r': 0.0}
+                              if side_attr.data[index].value > 0.0 else
+                              {'l': 0.0, 'r': 1.0})
+            pair = upper_w + fore_w + palm_w
+            if pair < 0.18:
                 continue
             side = 'l' if side_score['l'] >= side_score['r'] else 'r'
             seg = segments[side]
             world = mesh_world @ vertex.co
-            pair = upper_w + fore_w
             delta = Vector()
-            for kind, origin, axis, length, weight in (
+            for kind, origin, axis, length, weight, t_lo, t_hi in (
                     ('upper', seg['upper_o'], seg['upper_a'],
-                     seg['upper_l'], upper_w),
+                     seg['upper_l'], upper_w, -0.08, 1.08),
                     ('fore', seg['fore_o'], seg['fore_a'],
-                     seg['fore_l'], fore_w)):
+                     seg['fore_l'], fore_w, -0.08, 1.12),
+                    ('palm', seg['palm_o'], seg['palm_a'],
+                     seg['palm_l'], palm_w, -0.20, 1.40)):
                 if weight < 0.05 or length <= 1e-6:
                     continue
                 rel = world - origin
                 along = float(rel.dot(axis))
                 t = along / length
-                if t < -0.08 or t > 1.08:
+                if t < t_lo or t > t_hi:
                     continue
                 fade = 1.0
-                if kind == 'upper':
-                    if t < 0.12:
-                        fade = _smoothstep01((t + 0.08) / 0.20)
-                    elif t > 0.88:
-                        fade = _smoothstep01((1.08 - t) / 0.20)
-                else:
-                    if t < 0.08:
-                        fade = _smoothstep01((t + 0.05) / 0.13)
-                    elif t > 0.82:
-                        fade = _smoothstep01((1.08 - t) / 0.26)
-                influence = min(1.0, (weight / pair) * fade * (1.0 - palm_w))
+                if kind == 'upper' and t < 0.12:
+                    fade = _smoothstep01((t + 0.08) / 0.20)
+                elif kind == 'palm' and t > 1.08:
+                    fade = _smoothstep01((t_hi - t) / max(1e-6, t_hi - 1.08))
+                influence = min(1.0, (weight / pair) * fade)
+                if source_profile:
+                    # The PMX shoulder cap has a real clavicle→upper-arm
+                    # transition. Do not apply the full arm-radius factor to
+                    # clavicle-dominant vertices: clothing there otherwise
+                    # shows a thickness step at the shoulder seam.
+                    arm_attr = mesh.data.attributes.get('gem2_source_arm_weight')
+                    clav_attr = mesh.data.attributes.get(
+                        'gem2_source_clavicle_weight')
+                    if arm_attr is not None and clav_attr is not None:
+                        arm_mass = max(0.0, float(arm_attr.data[index].value))
+                        clav_mass = max(0.0, float(clav_attr.data[index].value))
+                        support = arm_mass / max(1e-6, arm_mass + clav_mass)
+                        influence *= _smoothstep01((support - 0.30) / 0.50)
                 if influence <= 1e-4:
                     continue
                 radial = rel - axis * along
-                if radial.length <= 1e-8:
+                if radial.length <= 1e-8 or radial.length > 3.5:
                     continue
-                scale = 1.0 + (factor - 1.0) * influence
+                local_factor = hand_factor if kind == 'palm' else factor
+                if kind == 'upper':
+                    # Smoothly meet the unchanged shoulder and elbow sections.
+                    upper_fade = (_smoothstep01(t / 0.20)
+                                  * (1.0 - _smoothstep01((t - 0.75) / 0.25)))
+                    local_factor *= 1.0 + (upper_factor - 1.0) * upper_fade
+                scale = 1.0 + (local_factor - 1.0) * influence
                 delta += radial * (scale - 1.0)
             if delta.length <= 1e-9:
                 continue
@@ -6583,37 +9571,82 @@ def goh_adjust_arm_thickness_geometry(mesh, src, tgt, mirrored=False,
             changed_vertices.add(index)
             maximum_move = max(maximum_move, delta.length)
 
+    if active and continuous_hs2:
+        from .hs2_arm_surface import thicken
+        changed_vertices, maximum_move = thicken(
+            mesh, segments, [item.vector[:] for item in weights_attr.data],
+            [item.value for item in side_attr.data], factor, hand_factor, upper_factor)
     if changed_vertices or restored:
         mesh.data.update()
         bpy.context.view_layer.update()
     details = {
-        'mode': 'radial_arm_thickness_v1',
+        'mode': ('hs2_continuous_absolute_anatomical_mass' if continuous_hs2
+                 else 'radial_arm_upper_and_hand_thickness'),
         'factor': round(float(factor), 6),
+        'hand_factor': round(float(hand_factor), 6),
+        'upper_factor': round(float(upper_factor), 6),
         'vertices': len(changed_vertices),
         'restored': int(restored),
         'maximum_move': round(float(maximum_move), 6),
     }
+    if recover_segments:
+        details['warnings'] = warnings
+        details['preserved_vertices'] = len(preserved)
     mesh['mowas2_arm_thickness_version'] = version
     mesh['mowas2_arm_thickness'] = float(factor)
+    mesh['mowas2_hand_thickness'] = float(hand_factor)
+    mesh['mowas2_upper_arm_thickness'] = float(upper_factor)
+    from .source_attachment_weights import preserve_kk_rigid_arm_details
+    rigid_details = preserve_kk_rigid_arm_details(mesh, src)
+    details['rigid_arm_details'] = rigid_details
     mesh['mowas2_arm_thickness_details'] = json.dumps(details, sort_keys=True)
-    print('[arm-thick] factor %.3f: %d vertices, max %.6f'
-          % (factor, len(changed_vertices), maximum_move))
-    return {'changed': len(changed_vertices), 'restored': restored,
-            'details': details}
+    print('[arm-thick] arm %.3f hand %.3f upper %.3f: %d vertices, max %.6f'
+          % (factor, hand_factor, upper_factor, len(changed_vertices), maximum_move))
+    result = {'changed': len(changed_vertices) + rigid_details['changed'], 'restored': restored,
+              'details': details}
+    if recover_segments:
+        result['warnings'] = warnings
+    return result
 
 
-def _goh_shoulder_inset():
-    """读取肩部/锁骨区横向缩窄倍率。<1 = 肩点内收（二次元窄肩），rest 不动。
+def _find_frozen_pmx_mesh(scene=None):
+    scene = scene or bpy.context.scene
+    if scene is None:
+        return None
+    for obj in scene.objects:
+        if obj.type == 'MESH' and obj.get('mowas2_frozen'):
+            return obj
+    return None
 
-    仅方案 B（GEOMETRY）生效；方案 C 默认窄肩走骨骼级目标，不再叠一层几何内收。
+
+def _goh_shoulder_inset(scene=None):
+    """读取肩部/锁骨/上臂横向缩窄倍率。<1 = 往身体收，rest 不动。
+
+    GEOMETRY：直接用 inset 滑条。
+    SKELETON：用肩宽系数相对冻结时的 clone 系数，避免和 Plan-C 叠乘；
+    冻结后拖系数即可即时预览，不必重新对齐。
     """
     try:
-        sc = bpy.context.scene
-        if sc and hasattr(sc, 'mowas2_props'):
-            if str(getattr(sc.mowas2_props, 'goh_shoulder_mode', 'SKELETON')) != 'GEOMETRY':
-                return 1.0
-            value = float(getattr(sc.mowas2_props, 'goh_shoulder_inset', 1.0))
-            return max(0.6, min(1.15, value))
+        sc = scene or bpy.context.scene
+        if not (sc and hasattr(sc, 'mowas2_props')):
+            return 1.0
+        props = sc.mowas2_props
+        mode = str(getattr(props, 'goh_shoulder_mode', 'SKELETON'))
+        if mode == 'GEOMETRY':
+            return max(0.6, min(1.15, float(getattr(props, 'goh_shoulder_inset', 1.0))))
+        if mode != 'SKELETON':
+            return 1.0
+        current = max(0.5, min(1.5, float(getattr(
+            props, 'goh_shoulder_narrow_ratio', SHOULDER_NARROW_RATIO_DEFAULT))))
+        baked = current
+        mesh = _find_frozen_pmx_mesh(scene)
+        if mesh is not None:
+            stored = mesh.get('mowas2_shoulder_narrow_ratio')
+            if stored is not None:
+                baked = float(stored)
+        if abs(baked) < 1e-6:
+            baked = 1.0
+        return max(0.55, min(1.15, current / baked))
     except Exception:
         pass
     return 1.0
@@ -6621,7 +9654,7 @@ def _goh_shoulder_inset():
 
 def goh_adjust_shoulder_inset_geometry(mesh, src, tgt, mirrored=False,
                                        force=False):
-    """Reversible shoulder+upper-arm+forearm inset; palms stay put (v5).
+    """Reversible shoulder+upper-arm+forearm inset; palms stay put (v6).
 
     Pull the shoulder band, upper arm and forearm toward the body centerline
     along the clavicle lateral axis as one unit:
@@ -6632,8 +9665,12 @@ def goh_adjust_shoulder_inset_geometry(mesh, src, tgt, mirrored=False,
     (gem2_shoulder_inset_base) so the viewport slider moves both ways without
     accumulation.
     """
-    version = 5
-    factor = _goh_shoulder_inset()
+    operation_scene = _scene_for_objects(mesh, src, tgt)
+    standard = detect_source_mode(src=src, tgt=tgt) == 'mmd' if src else False
+    if standard and _goh_shoulder_mode(operation_scene) == 'SKELETON':
+        return {'changed': 0, 'skipped': 'standard narrow width is baked at step 3; forearm pinned'}
+    version = 6
+    factor = _goh_shoulder_inset(operation_scene)
     if mesh is None or src is None or tgt is None or mesh.type != 'MESH':
         return {'changed': 0, 'skipped': 'missing mesh/source/target'}
     stored_version = int(mesh.get('mowas2_shoulder_inset_version', 0))
@@ -6667,6 +9704,8 @@ def goh_adjust_shoulder_inset_geometry(mesh, src, tgt, mirrored=False,
     # 手掌/手指保持在 GOH 手骨上；上臂+前臂作为一整体内收。
     def is_palm_hand(name):
         ln = name.lower()
+        if standard and (ln.startswith('hand2') or ln.startswith('hand_rot')):
+            return True
         return (ln.startswith('palm') or ln.startswith('hand_ik')
                 or ln.startswith('palm_ik') or ln.startswith('finger')
                 or ln in ('right_hand', 'left_hand', 'hand3l', 'hand3r'))
@@ -6728,13 +9767,13 @@ def goh_adjust_shoulder_inset_geometry(mesh, src, tgt, mirrored=False,
     active = abs(factor - 1.0) > 1e-6
     restored = (_restore_point_vectors(mesh, attribute,
                                        set(candidate_strength))
-                if attribute is not None and force else 0)
+                if attribute is not None else 0)
     if attribute is None and active:
         attribute = _ensure_point_vector_attribute(mesh,
                                                    'gem2_shoulder_inset_base')
 
     def world_head(name):
-        return (tgt.matrix_world @ tgt.pose.bones[name].matrix).translation
+        return _rest_wpos(tgt, name)
 
     cl = world_head('clavicle_left')
     cr = world_head('clavicle_right')
@@ -6748,9 +9787,14 @@ def goh_adjust_shoulder_inset_geometry(mesh, src, tgt, mirrored=False,
     wrist_z = min(world_head('hand_rot1l').z, world_head('hand_rot1r').z)
     z_lo = min(cl_z, wrist_z) - 1.5
     z_hi = cl_z + 2.5
-    # 横向作用范围：到上臂外缘（锁骨半宽 4 倍）
+    # 横向作用范围：覆盖到肘/腕外缘。旧值 cl_half*4 裁掉了 blend 衔接
+    # 下外张的上臂，正是相对 KK/t2 看起来更宽的那一圈。
     cl_half = (cr - cl).length * 0.5
-    lateral_limit = cl_half * 4.0
+    arm_half = 0.0
+    for name in ('hand2l', 'hand2r', 'hand_rot1l', 'hand_rot1r'):
+        rel = abs((world_head(name) - center).dot(lateral))
+        arm_half = max(arm_half, rel)
+    lateral_limit = max(cl_half * 4.0, arm_half) + 1.5
     world_to_local = mesh.matrix_world.inverted_safe().to_3x3()
 
     changed_vertices = set()
@@ -6775,6 +9819,21 @@ def goh_adjust_shoulder_inset_geometry(mesh, src, tgt, mirrored=False,
             if arm_unit:
                 strength = 1.0
             strength = min(1.0, strength)
+            # Keep the armpit from collapsing into the ribcage: under-arm
+            # verts near the shoulder joint keep their medial position.
+            h1_ref = (world_head('hand1l') if rel < 0 else world_head('hand1r'))
+            h2_ref = (world_head('hand2l') if rel < 0 else world_head('hand2r'))
+            arm_vec = h2_ref - h1_ref
+            if arm_vec.length > 1e-6:
+                arm_dir = arm_vec / arm_vec.length
+                up = Vector((0.0, 0.0, 1.0))
+                up = up - arm_dir * up.dot(arm_dir)
+                if up.length > 1e-6:
+                    up.normalize()
+                    off = v - h1_ref
+                    pit = _smoothstep01(max(0.0, -off.dot(up)) / 0.85)
+                    along = _smoothstep01(off.dot(arm_dir) / max(0.8, arm_vec.length * 0.45))
+                    strength *= (1.0 - 0.92 * pit * (1.0 - along))
             if strength <= 1e-4:
                 continue
             if arm_unit:
@@ -6799,7 +9858,7 @@ def goh_adjust_shoulder_inset_geometry(mesh, src, tgt, mirrored=False,
         mesh.data.update()
         bpy.context.view_layer.update()
     details = {
-        'mode': 'shoulder_upper_forearm_inset_v5',
+        'mode': 'shoulder_upper_forearm_inset_v6',
         'factor': round(float(factor), 6),
         'vertices': len(changed_vertices),
         'candidates': len(candidate_strength),
@@ -6815,17 +9874,181 @@ def goh_adjust_shoulder_inset_geometry(mesh, src, tgt, mirrored=False,
     mesh['mowas2_shoulder_inset_version'] = version
     mesh['mowas2_shoulder_inset_factor'] = float(factor)
     mesh['mowas2_shoulder_inset_details'] = json.dumps(details, sort_keys=True)
-    print('[shoulder-inset] v5 factor %.3f: %d verts (shoulder+upper+forearm), '
+    print('[shoulder-inset] v6 factor %.3f: %d verts (shoulder+upper+forearm), '
           'max %.6f' % (factor, len(changed_vertices), maximum_move))
     return {'changed': len(changed_vertices), 'restored': restored,
             'details': details}
 
 
-def _goh_shoulder_mode():
+def goh_adjust_shoulder_height_geometry(mesh, src, tgt, mirrored=False,
+                                        force=False):
+    """Keep GOH shoulder height and fill the M-dip the KK way (v2).
+
+    v1 dropped the shoulder pad and made a two-peak M in animation. v2
+    restores that drop, then lengthens waist/chest by body weights (waist
+    first) so the sternum meets the clavicle line. Neck/Head translate up
+    with that lift so body weights do not squash them.
+    """
+    version = STANDARD_MMD_SHOULDER_HEIGHT_VERSION
+    if mesh is None or tgt is None or mesh.type != 'MESH':
+        return {'changed': 0, 'skipped': 'missing mesh/target'}
+    if str(mesh.get('mowas2_source_mode', '')) == 'kk':
+        return {'changed': 0, 'skipped': 'kk keeps its own shoulder tune'}
+    if not STANDARD_MMD_ARM_SHOULDER_ENABLED and not force:
+        mesh['mowas2_shoulder_height_version'] = \
+            STANDARD_MMD_SHOULDER_HEIGHT_VERSION
+        return {'changed': 0,
+                'skipped': 'standard-MMD shoulder-height off (arm rebuild)'}
+    stored_version = int(mesh.get('mowas2_shoulder_height_version', 0))
+    if not force and stored_version >= version:
+        return {'changed': 0, 'skipped': 'already adjusted'}
+    required = ('clavicle_left', 'clavicle_right', 'hand1l', 'hand1r')
+    if not all(name in tgt.data.bones for name in required):
+        return {'changed': 0, 'skipped': 'missing target shoulder bones'}
+
+    def world_head(name):
+        return _rest_wpos(tgt, name)
+
+    clz = 0.5 * (world_head('clavicle_left').z + world_head('clavicle_right').z)
+    h1z = 0.5 * (world_head('hand1l').z + world_head('hand1r').z)
+    groups = {group.name: group.index for group in mesh.vertex_groups}
+    body_ids = {groups[n] for n in ('body', 'ik_leftright') if n in groups}
+    chest_ids = {groups[n] for n in ('ik_updown',) if n in groups}
+    head_ids = {groups[n] for n in ('head',) if n in groups}
+    cl_ids = {groups[n] for n in ('clavicle_left', 'clavicle_right')
+              if n in groups}
+    h1_ids = {groups[n] for n in ('hand1l', 'hand1r') if n in groups}
+    arm_ids = {groups[n] for n in ('hand2l', 'hand2r', 'hand_rot1l',
+                                   'hand_rot1r', 'palm1l', 'palm1r',
+                                   'palm2l', 'palm2r', 'palm3l', 'palm3r')
+               if n in groups}
+
+    baked = bool(mesh.get('mowas2_standard_mmd_torso_baked'))
+    if baked:
+        mesh['mowas2_shoulder_height_version'] = version
+        return {'changed': 0, 'skipped': 'torso height already baked in pose'}
+
+    drop_attr = mesh.data.attributes.get('gem2_shoulder_height_base')
+    restored_drop = 0
+    if drop_attr is not None and stored_version <= 1:
+        restored_drop = _restore_point_vectors(
+            mesh, drop_attr, set(range(len(mesh.data.vertices))))
+        try:
+            mesh.data.attributes.remove(drop_attr)
+        except (RuntimeError, AttributeError):
+            pass
+
+    waist_zs = []
+    chest_zs = []
+    for vertex in mesh.data.vertices:
+        weights = {item.group: float(item.weight) for item in vertex.groups}
+        z = (mesh.matrix_world @ vertex.co).z
+        if sum(weights.get(i, 0.0) for i in body_ids) >= 0.35 and 16.0 <= z <= 24.5:
+            waist_zs.append(z)
+        if sum(weights.get(i, 0.0) for i in chest_ids) >= 0.35 and 24.0 <= z <= 30.0:
+            chest_zs.append(z)
+    waist_z = (sorted(waist_zs)[len(waist_zs) // 2] if waist_zs else 21.0)
+    chest_z = (sorted(chest_zs)[len(chest_zs) // 2] if chest_zs else 27.0)
+    chest_lift = max(0.0, min(STANDARD_MMD_TORSO_CHEST_LIFT_MAX,
+                              (clz - chest_z) * STANDARD_MMD_TORSO_CHEST_LIFT_SCALE))
+    neck_follow = STANDARD_MMD_TORSO_NECK_FOLLOW
+    neck_extra = STANDARD_MMD_TORSO_NECK_EXTRA
+    center_extra = STANDARD_MMD_TORSO_CENTER_EXTRA
+    span = max(1e-3, chest_z - waist_z)
+    # Pose-baked freeze already has the waist/chest bone lift; only add the
+    # extra neck/head and midline rise so shoulders stay put.
+    pose_baked = baked
+    geom_chest = 0.0 if pose_baked else chest_lift
+    geom_neck = (neck_extra + max(0.0, chest_lift * (neck_follow - 0.80))
+                 if pose_baked else chest_lift * neck_follow + neck_extra)
+
+    torso_attr = mesh.data.attributes.get('gem2_torso_height_base')
+    restored_torso = 0
+    if torso_attr is not None and not pose_baked:
+        restored_torso = _restore_point_vectors(
+            mesh, torso_attr, set(range(len(mesh.data.vertices))))
+    if torso_attr is None:
+        torso_attr = _ensure_point_vector_attribute(mesh, 'gem2_torso_height_base')
+
+    world_to_local = mesh.matrix_world.inverted_safe().to_3x3()
+    changed = 0
+    maximum = 0.0
+    torso_n = 0
+    head_n = 0
+    if geom_chest > 1e-5 or geom_neck > 1e-5 or center_extra > 1e-5:
+        for vertex in mesh.data.vertices:
+            weights = {item.group: float(item.weight) for item in vertex.groups}
+            if any(weights.get(i, 0.0) >= 0.40 for i in arm_ids):
+                continue
+            cl_w = sum(weights.get(i, 0.0) for i in cl_ids)
+            h1_w = sum(weights.get(i, 0.0) for i in h1_ids)
+            body_w = sum(weights.get(i, 0.0) for i in body_ids)
+            chest_w = sum(weights.get(i, 0.0) for i in chest_ids)
+            head_w = sum(weights.get(i, 0.0) for i in head_ids)
+            world = mesh.matrix_world @ vertex.co
+            dz = 0.0
+            if head_w >= 0.20:
+                dz = geom_neck * min(1.0, head_w / 0.55)
+                head_n += 1
+            else:
+                # Keep the aligned shoulder line; only raise the center column.
+                if cl_w + h1_w >= 0.45:
+                    continue
+                torso_w = body_w + chest_w
+                midline = 1.0 - _smoothstep01(abs(world.y) / 2.15)
+                fade_shoulder = 1.0 - _smoothstep01(
+                    (world.z - (clz - 2.2)) / 2.2)
+                if geom_chest > 1e-5 and torso_w >= 0.12 and world.z > waist_z + 0.15:
+                    t = max(0.0, min(1.0, (world.z - waist_z) / span))
+                    waist_t = _smoothstep01(
+                        t / max(1e-6, STANDARD_MMD_TORSO_WAIST_SHARE))
+                    dz = geom_chest * min(1.0, torso_w) * waist_t * fade_shoulder
+                if center_extra > 1e-5 and chest_w >= 0.12:
+                    dz += (center_extra * min(1.0, chest_w)
+                           * midline * fade_shoulder)
+                if dz > 1e-5:
+                    torso_n += 1
+            if dz <= 1e-5:
+                continue
+            local = world_to_local @ Vector((0.0, 0.0, dz))
+            if local.length <= 1e-9:
+                continue
+            vertex.co += local
+            changed += 1
+            maximum = max(maximum, dz)
+
+    if changed or restored_drop or restored_torso:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    details = {
+        'mode': 'torso_center_neck_extra_v3',
+        'clavicle_z': round(float(clz), 6),
+        'hand1_z': round(float(h1z), 6),
+        'waist_z': round(float(waist_z), 6),
+        'chest_z': round(float(chest_z), 6),
+        'chest_lift': round(float(chest_lift), 6),
+        'neck_follow': round(float(neck_follow), 6),
+        'torso_vertices': int(torso_n),
+        'head_vertices': int(head_n),
+        'vertices': int(changed),
+        'restored_drop': int(restored_drop),
+        'restored_torso': int(restored_torso),
+        'maximum_lift': round(float(maximum), 6),
+    }
+    mesh['mowas2_shoulder_height_version'] = version
+    mesh['mowas2_standard_mmd_chest_lift'] = float(chest_lift)
+    mesh['mowas2_shoulder_height_details'] = json.dumps(details, sort_keys=True)
+    print('[shoulder-height] v3 center/neck +%.3f / +%.3f, %d verts, max %.4f'
+          % (geom_chest + center_extra, geom_neck, changed, maximum))
+    return {'changed': changed, 'restored': restored_drop + restored_torso,
+            'details': details}
+
+
+def _goh_shoulder_mode(scene=None):
     """读取肩宽控制模式：'OFF'(默认) / 'GEOMETRY'(方案B 冻结几何内收) /
     'SKELETON'(方案C 窄肩对齐骨架)。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             return str(getattr(sc.mowas2_props, 'goh_shoulder_mode', 'OFF'))
     except Exception:
@@ -6833,24 +10056,145 @@ def _goh_shoulder_mode():
     return 'OFF'
 
 
-def _goh_shoulder_narrow_ratio():
+def _goh_shoulder_narrow_ratio(scene=None):
     """方案 C 目标肩宽系数：1.0 = KK 源骨骼测量肩宽；<1 更窄、>1 更宽。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             value = float(getattr(sc.mowas2_props,
-                                  'goh_shoulder_narrow_ratio', 0.96))
+                                  'goh_shoulder_narrow_ratio',
+                                  SHOULDER_NARROW_RATIO_DEFAULT))
             return max(0.5, min(1.5, value))
     except Exception:
         pass
-    return 1.0
+    return SHOULDER_NARROW_RATIO_DEFAULT
 
 
-def _goh_shoulder_attach():
+def _goh_tip_tuck_amount(scene=None):
+    try:
+        sc = scene or bpy.context.scene
+        if sc and hasattr(sc, 'mowas2_props'):
+            return max(0.0, min(1.0, float(getattr(
+                sc.mowas2_props, 'goh_tip_tuck_amount',
+                SHOULDER_TIP_TUCK_AMOUNT))))
+    except Exception:
+        pass
+    return SHOULDER_TIP_TUCK_AMOUNT
+
+
+def _goh_tip_tuck_keep(scene=None):
+    try:
+        sc = scene or bpy.context.scene
+        if sc and hasattr(sc, 'mowas2_props'):
+            return max(0.0, min(0.95, float(getattr(
+                sc.mowas2_props, 'goh_tip_tuck_keep',
+                SHOULDER_TIP_TUCK_KEEP))))
+    except Exception:
+        pass
+    return SHOULDER_TIP_TUCK_KEEP
+
+
+def _goh_tip_tuck_h2_share(scene=None):
+    try:
+        sc = scene or bpy.context.scene
+        if sc and hasattr(sc, 'mowas2_props'):
+            return max(0.0, min(1.0, float(getattr(
+                sc.mowas2_props, 'goh_tip_tuck_h2_share',
+                SHOULDER_TIP_TUCK_H2_SHARE))))
+    except Exception:
+        pass
+    return SHOULDER_TIP_TUCK_H2_SHARE
+
+
+def _goh_blade_guard_deep_medial(scene=None):
+    try:
+        sc = scene or bpy.context.scene
+        if sc and hasattr(sc, 'mowas2_props'):
+            return max(0.30, min(0.90, float(getattr(
+                sc.mowas2_props, 'goh_blade_guard_deep_medial',
+                SHOULDER_BLADE_GUARD_DEEP_MEDIAL))))
+    except Exception:
+        pass
+    return SHOULDER_BLADE_GUARD_DEEP_MEDIAL
+
+
+def _goh_girdle_smooth_band(scene=None):
+    try:
+        sc = scene or bpy.context.scene
+        if sc and hasattr(sc, 'mowas2_props'):
+            return max(0.05, min(0.60, float(getattr(
+                sc.mowas2_props, 'goh_girdle_smooth_band',
+                SHOULDER_GIRDLE_SMOOTH_BAND))))
+    except Exception:
+        pass
+    return SHOULDER_GIRDLE_SMOOTH_BAND
+
+
+def _goh_kk_shoulder_pad_fraction(scene=None):
+    try:
+        sc = scene or bpy.context.scene
+        if sc and hasattr(sc, 'mowas2_props'):
+            return max(0.0, min(1.0, float(getattr(
+                sc.mowas2_props, 'goh_kk_shoulder_pad_fraction',
+                KK_SHOULDER_PAD_CLAVICLE_FRACTION))))
+    except Exception:
+        pass
+    return KK_SHOULDER_PAD_CLAVICLE_FRACTION
+
+
+def _goh_kk_chest_lift_scale(scene=None):
+    try:
+        sc = scene or bpy.context.scene
+        if sc and hasattr(sc, 'mowas2_props'):
+            return max(0.0, min(1.0, float(getattr(
+                sc.mowas2_props, 'goh_kk_chest_lift_scale',
+                KK_CHEST_LIFT_SCALE))))
+    except Exception:
+        pass
+    return KK_CHEST_LIFT_SCALE
+
+
+def _goh_kk_shoulder_min_above_arm(scene=None):
+    try:
+        sc = scene or bpy.context.scene
+        if sc and hasattr(sc, 'mowas2_props'):
+            return max(0.0, min(0.40, float(getattr(
+                sc.mowas2_props, 'goh_kk_shoulder_min_above_arm',
+                KK_SHOULDER_PAD_MIN_ABOVE_ARM))))
+    except Exception:
+        pass
+    return KK_SHOULDER_PAD_MIN_ABOVE_ARM
+
+
+def _goh_shoulder_round_strength(scene=None):
+    try:
+        sc = scene or bpy.context.scene
+        if sc and hasattr(sc, 'mowas2_props'):
+            return max(0.0, min(1.0, float(getattr(
+                sc.mowas2_props, 'goh_shoulder_round_strength',
+                SHOULDER_ROUND_STRENGTH))))
+    except Exception:
+        pass
+    return SHOULDER_ROUND_STRENGTH
+
+
+def _goh_shoulder_round_passes(scene=None):
+    try:
+        sc = scene or bpy.context.scene
+        if sc and hasattr(sc, 'mowas2_props'):
+            return max(0, min(8, int(getattr(
+                sc.mowas2_props, 'goh_shoulder_round_passes',
+                SHOULDER_ROUND_PASSES))))
+    except Exception:
+        pass
+    return SHOULDER_ROUND_PASSES
+
+
+def _goh_shoulder_attach(scene=None):
     """方案 C 手链衔接方式：'full'=整链平移（keepfrozen 现状）；
     'blend'=综合方案（肩缩放 + 前臂/手原位 + 上臂共线衔接）。"""
     try:
-        sc = bpy.context.scene
+        sc = scene or bpy.context.scene
         if sc and hasattr(sc, 'mowas2_props'):
             return str(getattr(sc.mowas2_props, 'goh_shoulder_attach', 'blend'))
     except Exception:
@@ -6858,36 +10202,107 @@ def _goh_shoulder_attach():
     return 'blend'
 
 
-def goh_measure_source_shoulder(src):
+_SHOULDER_PASS_SIGNATURE_SCHEMA = 1
+
+
+def _shoulder_pass_signature(name, scene=None):
+    """Return a persistent signature for an irreversible weight pass.
+
+    The old implementation compared a mesh marker with a module-global counter.
+    That counter is reset by a Blender restart, while the marker is saved in the
+    blend file; a changed slider could therefore be reported as already applied.
+    Signatures make the decision depend on the saved inputs instead of process
+    lifetime.
+    """
+    values = {
+        'blade_guard': {
+            'deep_medial': _goh_blade_guard_deep_medial(scene),
+        },
+        'girdle_smooth': {
+            'band': _goh_girdle_smooth_band(scene),
+            'passes': SHOULDER_GIRDLE_SMOOTH_PASSES,
+        },
+        'tip_tuck': {
+            'amount': _goh_tip_tuck_amount(scene),
+            'keep': _goh_tip_tuck_keep(scene),
+            'h2_share': _goh_tip_tuck_h2_share(scene),
+        },
+        'round': {
+            'strength': _goh_shoulder_round_strength(scene),
+            'passes': _goh_shoulder_round_passes(scene),
+        },
+        'kk_line': {
+            'pad_fraction': _goh_kk_shoulder_pad_fraction(scene),
+            'chest_lift_scale': _goh_kk_chest_lift_scale(scene),
+            'min_above_arm': _goh_kk_shoulder_min_above_arm(scene),
+        },
+    }
+    if name not in values:
+        raise ValueError('unknown shoulder pass: ' + str(name))
+    return json.dumps({'schema': _SHOULDER_PASS_SIGNATURE_SCHEMA,
+                       'pass': name, 'values': values[name]},
+                      sort_keys=True, separators=(',', ':'))
+
+
+def _shoulder_pass_state(mesh, marker, signature_key, version, signature,
+                         force=False):
+    """Return a skip reason for a previously-mutated mesh, or ``None``.
+
+    A marker with a missing/different signature is stale.  Reapplying an
+    irreversible weight pass on that mesh would compound the weights, so the
+    caller must rebuild from the PMX baseline instead.
+    """
+    if force or marker not in mesh:
+        return None
+    try:
+        applied = int(mesh.get(marker, 0))
+    except (TypeError, ValueError):
+        applied = 0
+    if (applied >= int(version)
+            and mesh.get(signature_key) == signature):
+        return 'already applied'
+    return 'settings or algorithm changed; rebuild from source'
+
+
+def goh_measure_source_shoulder(src, scene=None):
     """测量源骨架肩宽（世界横向距离），供方案 C 窄肩目标换算。
 
-    标准四级 MMD 肩链中 ShoulderP/Shoulder 的 head 是胸口侧取消骨/锁骨根，
-    真正对应目标 hand1 的肩关节是 Arm（与 ShoulderC 同点）。这类结构只取
-    Arm_L/R；其他结构（尤其 KK/KKS）保持原候选顺序和原算法不变。
+    标准 PMX 的 Arm_L/R 是真正上臂关节；缺少 ShoulderP 或 ShoulderC
+    不改变这个含义。KK/KKS 保持原候选顺序和原算法不变。
     """
     if src is None:
         return None
-    standard_mmd = _has_standard_mmd_shoulder_chain(src)
+    standard_mmd = detect_source_mode(src=src) == 'mmd'
+    fallback = (
+        ('ShoulderP_L', 'ShoulderP_R'),
+        ('Shoulder_L', 'Shoulder_R'),
+        ('ShoulderC_L', 'ShoulderC_R'),
+    )
     if standard_mmd:
-        candidates = (('Arm_L', 'Arm_R'),)
+        candidates = (('Arm_L', 'Arm_R'),) + fallback
     else:
-        candidates = (
-            ('ShoulderP_L', 'ShoulderP_R'),
-            ('Shoulder_L', 'Shoulder_R'),
-            ('ShoulderC_L', 'ShoulderC_R'),
-            ('Arm_L', 'Arm_R'),
-        )
+        candidates = fallback + (('Arm_L', 'Arm_R'),)
     for left, right in candidates:
         if (left in src.pose.bones and right in src.pose.bones):
             wl = (src.matrix_world @ src.pose.bones[left].matrix).translation
             wr = (src.matrix_world @ src.pose.bones[right].matrix).translation
-            span = (wl - wr).length
-            if standard_mmd:
-                adjusted = span * STANDARD_MMD_SHOULDER_WIDTH_FACTOR
-                print('[shoulder-mmd] true joint span %.4f -> %.4f '
-                      '(factor %.2f)' % (
-                          span, adjusted, STANDARD_MMD_SHOULDER_WIDTH_FACTOR))
+            # Shoulder width is the body lateral distance.  Using the full
+            # 3D distance includes residual front/back or height offsets from
+            # pose solving and can make a narrow target wider than GOH.
+            joint_span = standard_mmd and left == 'Arm_L'
+            span = abs(float(wl.y - wr.y)) if joint_span else (wl - wr).length
+            if joint_span:
+                anim_factor = _goh_animation_shoulder_width(scene)
+                adjusted = (span * STANDARD_MMD_SHOULDER_WIDTH_FACTOR
+                            * anim_factor)
+                print('[shoulder-mmd] animation-aware joint span %.4f -> %.4f '
+                      '(base %.2f × animation %.3f)' % (
+                          span, adjusted, STANDARD_MMD_SHOULDER_WIDTH_FACTOR,
+                          anim_factor))
                 return adjusted
+            if standard_mmd:
+                print('[shoulder-mmd] WARNING: upper-arm joint pair missing; '
+                      'using %s/%s for shoulder width' % (left, right))
             print('[shoulder-C] source span %s~%s = %.4f'
                   % (left, right, span))
             return span
@@ -6896,7 +10311,7 @@ def goh_measure_source_shoulder(src):
 
 
 def goh_build_narrow_target_from_mdl(tgt, source_span, ratio=1.0,
-                                     attach='full'):
+                                     attach='full', center_on_reference=False):
     """方案 C：从原目标骨架的 MDL 重建一份只改肩宽的窄肩骨架。
 
     肩宽由 hand1（肩关节）横向位置决定。实现分两部分：
@@ -6921,6 +10336,8 @@ def goh_build_narrow_target_from_mdl(tgt, source_span, ratio=1.0,
     if not mdl_path or not os.path.isfile(mdl_path):
         return {'target': None, 'reason': 'missing gem2_mdl_path: %r' % mdl_path}
     narrow = build_target_from_mdl(mdl_path, name='skin_Armature_narrow')
+    if center_on_reference:
+        narrow.matrix_world = tgt.matrix_world.copy()
 
     mode = bpy.context.object.mode if bpy.context.object else 'OBJECT'
     if mode != 'OBJECT':
@@ -6943,14 +10360,30 @@ def goh_build_narrow_target_from_mdl(tgt, source_span, ratio=1.0,
         bpy.ops.object.mode_set(mode='OBJECT')
         bpy.data.objects.remove(narrow, do_unlink=True)
         return {'target': None, 'reason': 'zero original hand1 half span'}
-    target_half = float(source_span) * float(ratio) / 2.0
-    center_y = (eb['clavicle_left'].head.y + eb['clavicle_right'].head.y) / 2.0
+    # The source rig has already passed rigid/body fitting by the time plan-C
+    # runs, so its measured span may include the old GFA lateral stretch. A
+    # narrow target must never become wider than the GOH rest it replaces.
+    lateral_scale = ((narrow.matrix_world.to_3x3() @ Vector((0, 1, 0))).length
+                     if center_on_reference else 1.0)
+    requested_half = float(source_span) * float(ratio) / (2.0 * max(lateral_scale, 1e-8))
+    target_half = min(requested_half, orig_half * float(ratio))
+    center_y = (_standard_mmd_torso_center(tgt, world=False).y
+                if center_on_reference else
+                (eb['clavicle_left'].head.y + eb['clavicle_right'].head.y) / 2.0)
 
-    # 每侧手链位移 d：hand1 精确落目标位（带左右符号）
-    per_side = {'l': (target_half - h1l0) if h1l0 > center_y
-                else None,
-                'r': (-target_half - h1r0) if h1r0 < center_y
-                else None}
+    # Standard PMX uses the spine midline, not the asymmetric shoulder-pair
+    # midpoint. The legacy KK branch below is unchanged.
+    if center_on_reference:
+        # Spine-centered destinations need different L/R corrections because
+        # the reference hand1 offsets differ. Do not average their bias into
+        # the center or force equal translation magnitudes.
+        sign_l = 1.0 if h1l0 > h1r0 else -1.0
+        per_side = {'l': center_y + sign_l * target_half - h1l0,
+                    'r': center_y - sign_l * target_half - h1r0}
+    else:
+        # Existing KK behavior remains independently selectable.
+        per_side = {'l': (target_half - h1l0) if h1l0 > center_y else None,
+                    'r': (-target_half - h1r0) if h1r0 < center_y else None}
     d_l = per_side['l'] if per_side['l'] is not None else 0.0
     d_r = per_side['r'] if per_side['r'] is not None else 0.0
 
@@ -6979,9 +10412,24 @@ def goh_build_narrow_target_from_mdl(tgt, source_span, ratio=1.0,
         return 1
 
     if attach == 'blend':
-        # 肩宽收窄保持原样（锁骨按比例 + hand1 落到目标半宽），
-        # 前臂/手腕/手掌留在原 GOH；上臂绕收窄后的肩转到
-        # 「窄 hand1 → 原 hand_rot1」连线上，按原上臂:前臂比例放置，允许拉伸。
+        # v2 (2026-09-18): the elbow, wrist, palm chain and every hand IK
+        # carrier stay EXACTLY on the reference rest; the whole narrowing is
+        # absorbed by the upper-arm segment alone.
+        #
+        # v1 placed hand2 on the line "narrow hand1 -> original hand_rot1" at
+        # the original upper:fore ratio. Moving the shoulder inward lengthens
+        # that line, so v1 stretched the upper arm AND the forearm together
+        # (measured forearm 5.591 against a 5.2574 rest, +6.3%). The frozen
+        # wrist/palm then sat outboard of the real hand_rot1/palm1 pivots,
+        # which shows up as weapon-hold misalignment and flipped hand IK.
+        #
+        # The clavicle share is no longer a plain lateral rescale either. A
+        # jump in displacement between two neighbouring joints is what reads
+        # as "an extra joint between the shoulder and the upper arm": v1 moved
+        # the clavicle 0.43 but hand1 1.04 across only ~2.0 of bone, so the
+        # gradient broke at the shoulder. Equal strain per unit length gives
+        #     d_clav / d = 1 - L_clavicle_to_hand1 / L_upper_arm
+        # which spreads the same total narrowing without a gradient step.
         orig = {}
         for side in ('l', 'r'):
             hand1_name = 'hand1' + side
@@ -6994,34 +10442,57 @@ def goh_build_narrow_target_from_mdl(tgt, source_span, ratio=1.0,
                 bpy.ops.object.mode_set(mode='OBJECT')
                 bpy.data.objects.remove(narrow, do_unlink=True)
                 return goh_build_narrow_target_from_mdl(
-                    tgt, source_span, ratio=ratio, attach='full')
+                    tgt, source_span, ratio=ratio, attach='full',
+                    center_on_reference=center_on_reference)
             orig[side] = (eb[hand1_name].head.copy(),
                           eb[hand2_name].head.copy(),
                           eb[hand_rot_name].head.copy())
-        dy_cl_l = (cl_l0 - center_y) * (cl_scale - 1.0)
-        dy_cl_r = (cl_r0 - center_y) * (cl_scale - 1.0)
-        moved += move_bone('clavicle_left', dy_cl_l)
-        moved += move_bone('clavicle_right', dy_cl_r)
+
+        clavicle_moves = {}
+        for side, d, cl_name, cl_y0 in (('l', d_l, 'clavicle_left', cl_l0),
+                                        ('r', d_r, 'clavicle_right', cl_r0)):
+            o_h1, o_h2, _o_hr = orig[side]
+            upper_len = (o_h2 - o_h1).length
+            socket_len = (o_h1 - Vector((o_h1.x, cl_y0, o_h1.z))).length
+            if cl_name in eb:
+                socket_len = (o_h1 - eb[cl_name].head).length
+            share = 0.0
+            if upper_len > 1e-6:
+                share = max(0.0, 1.0 - socket_len / upper_len)
+            dy = ((cl_y0 - center_y) * (cl_scale - 1.0)
+                  if center_on_reference else d * share)
+            # Guard: never pull the clavicle root past this fraction of its
+            # original lateral offset, so the shoulder cap cannot be dragged
+            # into the neck on an aggressive narrow ratio.
+            offset0 = cl_y0 - center_y
+            if not center_on_reference and abs(offset0) > 1e-6:
+                limit = abs(offset0) * (1.0 - NARROW_CLAVICLE_MIN_HALF_FRACTION)
+                if abs(dy) > limit:
+                    dy = limit if dy > 0.0 else -limit
+            clavicle_moves[side] = (cl_name, dy, share)
+
+        for side in ('l', 'r'):
+            cl_name, dy, _share = clavicle_moves[side]
+            moved += move_bone(cl_name, dy)
         moved += place_bone('hand1l', eb['hand1l'].head + Vector((0, d_l, 0)))
         moved += place_bone('hand1r', eb['hand1r'].head + Vector((0, d_r, 0)))
-        for side, d in (('l', d_l), ('r', d_r)):
-            hand1_name = 'hand1' + side
+        for side in ('l', 'r'):
             hand2_name = 'hand2' + side
             hand_rot_name = 'hand_rot1' + side
-            o_h1, o_h2, o_hr = orig[side]
-            n_h1 = eb[hand1_name].head.copy()
-            arm_len = (o_h2 - o_h1).length
-            fore_len = (o_hr - o_h2).length
-            total = arm_len + fore_len
-            vec = o_hr - n_h1
-            vec_len = vec.length
-            if vec_len < 1e-6 or total < 1e-6:
-                continue
-            uvn = vec / vec_len
-            n_h2 = n_h1 + uvn * (vec_len * arm_len / total)
-            moved += place_bone(hand2_name, n_h2)
+            _o_h1, o_h2, o_hr = orig[side]
+            # Detach from the parent tail first: a connected child would be
+            # dragged by the hand1 move and silently re-stretch the forearm.
+            for name in (hand2_name, hand_rot_name):
+                if name in eb:
+                    eb[name].use_connect = False
+            # Elbow and wrist pinned to the reference rest -> forearm keeps its
+            # exact rest length, and the entire hand/IK chain below stays put.
+            moved += place_bone(hand2_name, o_h2.copy())
             moved += place_bone(hand_rot_name, o_hr.copy())
-        print('[shoulder-C] attach=blend: 肩缩放 + 前臂/手原位 + 上臂共线')
+        print('[shoulder-C] attach=blend v2: clavicle share L=%.3f R=%.3f | '
+              'elbow/wrist/hand pinned to reference | narrowing absorbed by '
+              'the upper arm'
+              % (clavicle_moves['l'][2], clavicle_moves['r'][2]))
     else:
         # ── 默认：手链整体平移（keepfrozen 行为）──
         dy_cl_l = (cl_l0 - center_y) * (cl_scale - 1.0)
@@ -7058,6 +10529,8 @@ def goh_build_narrow_target_from_mdl(tgt, source_span, ratio=1.0,
     bpy.context.view_layer.update()
     narrow['gem2_narrow_shoulder'] = True
     narrow['gem2_original_target'] = tgt.name
+    narrow['gem2_shoulder_reference_centered'] = bool(center_on_reference)
+    narrow['gem2_shoulder_center_y'] = float(center_y)
     print('[shoulder-C] narrow target: hand1 half %.3f -> %.3f | '
           'translate L d=%.4f R d=%.4f | clavicle scale x%.4f | bones: %d | '
           'attach=%s'
@@ -7068,6 +10541,164 @@ def goh_build_narrow_target_from_mdl(tgt, source_span, ratio=1.0,
             'bones_moved': moved, 'attach': attach}
 
 
+def goh_commit_narrow_target_rest(narrow, original):
+    """Copy a Plan-C clone rest into another armature (legacy helper).
+
+    The pipeline must not call this on the animation target. GOH ANM is keyed
+    to the original rest; writing a narrow rest made in-game shoulders wider
+    than vanilla GOH (standard-PMX / t4 Daiyan). Kept so old committed scenes
+    can still be restored by goh_restore_original_target_rest.
+    """
+    if (narrow is None or original is None or narrow.type != 'ARMATURE'
+            or original.type != 'ARMATURE'):
+        return {'changed': 0, 'reason': 'missing armatures'}
+    if narrow is original:
+        return {'changed': 0, 'reason': 'already original'}
+    source = {bone.name: bone for bone in narrow.data.bones}
+    if not source or any(name not in original.data.bones for name in source):
+        return {'changed': 0, 'reason': 'target bone sets differ'}
+
+    active = bpy.context.view_layer.objects.active
+    active_mode = getattr(active, 'mode', 'OBJECT') if active is not None else 'OBJECT'
+    if active_mode != 'OBJECT' and active is not original:
+        raise RuntimeError(
+            'Cannot commit narrow rest while another object is in Edit Mode; '
+            'leave that edit session first')
+    if active_mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.ops.object.select_all(action='DESELECT')
+    original.select_set(True)
+    bpy.context.view_layer.objects.active = original
+    bpy.ops.object.mode_set(mode='EDIT')
+    eb = original.data.edit_bones
+    original_inv = original.matrix_world.inverted_safe()
+    # Disconnect while writing coordinates; connected children otherwise move
+    # their heads implicitly and lose the exact clone rest.
+    for bone in eb:
+        bone.use_connect = False
+    for name, src_bone in source.items():
+        bone = eb.get(name)
+        if bone is None:
+            continue
+        head_world = narrow.matrix_world @ src_bone.head_local
+        tail_world = narrow.matrix_world @ src_bone.tail_local
+        bone.head = original_inv @ head_world
+        bone.tail = original_inv @ tail_world
+        # The clone inherits the original edit-bone roll; only head/tail are
+        # changed here because Blender data Bone exposes no writable roll.
+    for name, src_bone in source.items():
+        bone = eb.get(name)
+        if bone is not None:
+            bone.use_connect = bool(src_bone.use_connect)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.context.view_layer.update()
+
+    # build_target_from_mdl stores the unmirrored MDL world frames while the
+    # Blender rest uses the historical Y mirror. Replace the stored frames with
+    # the committed rest so mdl_io.write_mdl_file exports the narrow skeleton.
+    stored = original.get('gem2_world_mats')
+    if stored:
+        try:
+            backup = original.get('gem2_narrow_shoulder_original_world_mats')
+            if not backup:
+                backup = str(stored)
+                original['gem2_narrow_shoulder_original_world_mats'] = backup
+            base_mats = json.loads(backup) if isinstance(backup, str) else dict(backup)
+            mirror = Matrix.Diagonal((1.0, -1.0, 1.0, 1.0))
+            world_mats = dict(base_mats)
+            for name, src_bone in source.items():
+                # Keep the MDL's original world orientation. The plan-C clone
+                # only changes bone origins; exporting display-bone matrices
+                # here would replace raw MDL axes with Blender's child-aimed
+                # display axes and corrupt animation rotations.
+                raw_world = Matrix(base_mats[name])
+                display_head = narrow.matrix_world @ src_bone.head_local
+                raw_world.translation = mirror @ display_head
+                world_mats[name] = [[float(value) for value in row]
+                                     for row in raw_world]
+            original['gem2_world_mats'] = json.dumps(world_mats)
+        except (TypeError, ValueError, KeyError, IndexError):
+            print('[shoulder-C] warning: failed to update stored MDL rest')
+    original['gem2_narrow_shoulder_committed'] = True
+    original['gem2_narrow_shoulder_commit_version'] = \
+        NARROW_TARGET_COMMIT_VERSION
+    original['gem2_narrow_shoulder_source'] = narrow.name
+    print('[shoulder-C] committed narrow rest into target:', original.name)
+    return {'changed': 1, 'target': original.name,
+            'bones': len(source), 'version': NARROW_TARGET_COMMIT_VERSION}
+
+
+def goh_restore_original_target_rest(target):
+    """Restore the original wide target after leaving standard-MMD SKELETON mode."""
+    if target is None or target.type != 'ARMATURE':
+        return {'changed': 0, 'reason': 'missing target'}
+    if not bool(target.get('gem2_narrow_shoulder_committed')):
+        return {'changed': 0, 'reason': 'target rest is not committed narrow'}
+    backup = target.get('gem2_narrow_shoulder_original_world_mats')
+    if not backup:
+        return {'changed': 0, 'reason': 'missing original MDL rest backup'}
+    try:
+        target['gem2_world_mats'] = str(backup)
+        _legacy_rest_from_raw_metadata(target)
+    except (RuntimeError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        print('[shoulder-C] warning: failed to restore wide target:', exc)
+        return {'changed': 0, 'reason': 'restore failed'}
+    for key in ('gem2_narrow_shoulder_committed',
+                'gem2_narrow_shoulder_commit_version',
+                'gem2_narrow_shoulder_source'):
+        try:
+            del target[key]
+        except KeyError:
+            pass
+    print('[shoulder-C] restored original wide target rest:', target.name)
+    return {'changed': 1, 'target': target.name}
+
+
+def goh_ensure_standard_mmd_narrow_rest(src, tgt, mesh=None):
+    """Keep the bound/exported target on the original GOH rest.
+
+    Plan-C freeze may still use a temporary narrow clone. An older session
+    copied that clone into the animation armature so the preview looked
+    narrow, but GOH ANM is keyed to the vanilla rest, so playback expanded
+    shoulders past the original GOH skeleton. Restore any leftover commit
+    and never write a narrow rest back.
+    """
+    if tgt is None or tgt.type != 'ARMATURE':
+        return {'changed': 0, 'reason': 'missing target'}
+    restored = goh_restore_original_target_rest(tgt)
+    if restored.get('changed') and mesh is not None:
+        if 'gem2_narrow_target_commit_version' in mesh:
+            del mesh['gem2_narrow_target_commit_version']
+    return restored
+
+
+def _plan_c_bind_back_to_original(mesh, tgt):
+    """After freeze on a temp narrow clone, return the original animation target.
+
+    KK already bind-back without committing. Standard PMX must do the same so
+    preview rest and animation rest stay identical.
+    """
+    bind_name = mesh.get('gem2_bind_target_name') if mesh is not None else None
+    if bind_name and tgt is not None and bind_name != tgt.name:
+        restored = next((obj for obj in bpy.data.objects
+                         if obj.type == 'ARMATURE' and obj.name == bind_name),
+                        None)
+        if restored is not None:
+            print('[5.05] plan-C bind-back to original target:', bind_name)
+            tgt = restored
+        else:
+            print('[5.05] plan-C warn: original target %r missing' % bind_name)
+        for narrow_obj in [obj for obj in bpy.data.objects
+                           if obj.type == 'ARMATURE'
+                           and obj.get('gem2_narrow_shoulder')]:
+            print('[5.05] plan-C removing narrow temp:', narrow_obj.name)
+            narrow_data = narrow_obj.data
+            bpy.data.objects.remove(narrow_obj, do_unlink=True)
+            if narrow_data.users == 0:
+                bpy.data.armatures.remove(narrow_data)
+    return tgt
+
+
 def goh_scale_neck_follow_geometry(mesh, src, force=False):
     """Let neck skin/accessories follow head scale with reversible preview.
 
@@ -7076,9 +10707,10 @@ def goh_scale_neck_follow_geometry(mesh, src, force=False):
     can move in either direction without accumulating deformation.
     """
     version = 2
-    enabled = _goh_enlarge_head()
-    factor = _goh_head_scale()
-    follow = _goh_head_neck_follow()
+    operation_scene = _scene_for_objects(mesh, src)
+    enabled = _goh_enlarge_head(operation_scene)
+    factor = _goh_head_scale(operation_scene)
+    follow = _goh_head_neck_follow(operation_scene)
     if mesh is None or src is None or mesh.type != 'MESH':
         return {'changed': 0, 'skipped': 'missing mesh/source'}
     stored_version = int(mesh.get('mowas2_neck_follow_version', 0))
@@ -7169,6 +10801,8 @@ def goh_scale_neck_follow_geometry(mesh, src, force=False):
                   src.pose.bones[neck_name].matrix).translation
     head_world = (src.matrix_world @
                   src.pose.bones[head_name].matrix).translation
+    neck_world.z += float(mesh.get('mowas2_neck_profile_root_lift', 0.0))
+    head_world.z += float(mesh.get('mowas2_neck_profile_head_lift', 0.0))
     neck = mesh_inv @ neck_world
     head = mesh_inv @ head_world
     axis = head - neck
@@ -7236,8 +10870,9 @@ def goh_fix_pupil_depth_geometry(mesh, src=None, force=False):
     from mathutils.bvhtree import BVHTree
 
     version = 3
-    enabled = _goh_fix_pupil_depth()
-    clearance = _goh_pupil_clearance()
+    operation_scene = _scene_for_objects(mesh, src)
+    enabled = _goh_fix_pupil_depth(operation_scene)
+    clearance = _goh_pupil_clearance(operation_scene)
     if mesh is None or mesh.type != 'MESH':
         return {'changed': 0, 'skipped': 'missing mesh'}
     stored_version = int(mesh.get('mowas2_pupil_depth_version', 0))
@@ -7620,23 +11255,616 @@ def goh_fix_pupil_depth_geometry(mesh, src=None, force=False):
             'maximum_move': maximum_move, 'clamped': clamped}
 
 
+def _pose_head_world(arm, name):
+    """World-space posed bone head (not matrix.translation — they can differ)."""
+    return arm.matrix_world @ arm.pose.bones[name].head
+
+
+def _translate_pose_head_to(arm, name, target_world):
+    pb = arm.pose.bones[name]
+    head = arm.matrix_world @ pb.head
+    delta = target_world - head
+    if delta.length < 1e-7:
+        return 0
+    world = arm.matrix_world @ pb.matrix
+    pb.matrix = arm.matrix_world.inverted() @ (Matrix.Translation(delta) @ world)
+    bpy.context.view_layer.update()
+    return 1
+
+
+def _place_pose_bone_ends(arm, name, target_head, target_tail, iters=8):
+    """Hard-align a pose bone's world head AND tail to two world points.
+
+    Model-agnostic: only needs a pose bone and two endpoints. Works for
+    KK, standard MMD, twist-parented Elbow (ArmTwist/HandTwist), connected
+    or disconnected bones. Never uses local-Y scale — mmd_tools rest axes
+    are not the visual bone. Each iteration:
+
+      1) translate visual head to *target_head*
+      2) min-rotate around the head so head→tail matches target direction
+      3) world-axis scale from the head so length matches
+
+    Parent-scale coupling is absorbed by repeating until both residuals
+    fall under 1e-5 or *iters* is exhausted. Ratio is clamped only as a
+    safety net against zero-length stub bones, not as a per-model tweak.
+    """
+    if name not in arm.pose.bones:
+        return {'changed': 0, 'skipped': 'missing source'}
+    target_vec = target_tail - target_head
+    target_len = target_vec.length
+    if target_len < 1e-6:
+        return {'changed': 0, 'skipped': 'degenerate target'}
+
+    pb = arm.pose.bones[name]
+    world_mat = arm.matrix_world
+    world_inv = world_mat.inverted()
+    eps = 1e-5
+    min_ratio, max_ratio = 0.08, 12.0
+
+    def head_tail():
+        bpy.context.view_layer.update()
+        return (world_mat @ pb.head, world_mat @ pb.tail)
+
+    changed = 0
+    clamped = False
+    head_err = tail_err = 0.0
+    for _ in range(max(1, int(iters))):
+        head, tail = head_tail()
+        head_err = (head - target_head).length
+        tail_err = (tail - target_tail).length
+        if head_err < eps and tail_err < eps:
+            break
+
+        delta = target_head - head
+        if delta.length > 1e-8:
+            pb.matrix = world_inv @ (
+                Matrix.Translation(delta) @ (world_mat @ pb.matrix))
+            changed += 1
+            head, tail = head_tail()
+
+        source_dir = tail - head
+        if source_dir.length > 1e-6:
+            rotation = source_dir.rotation_difference(target_vec)
+            if abs(rotation.angle) > 1e-6:
+                rot_mat = rotation.to_matrix().to_4x4()
+                posed = world_mat @ pb.matrix
+                pb.matrix = world_inv @ (
+                    Matrix.Translation(head) @ rot_mat
+                    @ Matrix.Translation(-head) @ posed)
+                changed += 1
+                head, tail = head_tail()
+
+        source_len = (tail - head).length
+        if source_len > 1e-6:
+            ratio = target_len / source_len
+            if ratio < min_ratio or ratio > max_ratio:
+                ratio = max(min_ratio, min(max_ratio, ratio))
+                clamped = True
+            if abs(ratio - 1.0) > 1e-5:
+                axis = (tail - head).normalized()
+                if axis.dot(target_vec.normalized()) < 0.0:
+                    axis = -axis
+                scale_mat = Matrix.Scale(ratio, 4, axis)
+                posed = world_mat @ pb.matrix
+                pb.matrix = world_inv @ (
+                    Matrix.Translation(head) @ scale_mat
+                    @ Matrix.Translation(-head) @ posed)
+                changed += 1
+
+    head, tail = head_tail()
+    return {
+        'changed': changed,
+        'head_err': (head - target_head).length,
+        'tail_err': (tail - target_tail).length,
+        'clamped': clamped,
+    }
+
+
+def goh_align_standard_upper_arm_deformation(src, tgt, mirrored=False):
+    """Swing each arm independently, preserving its roll, volume and hand pose."""
+    original = bpy.data.objects.get(str(tgt.get('gem2_original_target', ''))) or tgt
+    inv = src.matrix_world.inverted()
+    details, warnings = {}, []
+    for side in ('L', 'R'):
+        arm = src.pose.bones.get('Arm_' + side)
+        elbow = src.pose.bones.get('Elbow_' + side)
+        ts = ('r' if side == 'L' else 'l') if mirrored else side.lower()
+        if (arm is None or elbow is None
+                or not all(n + ts in original.data.bones for n in ('hand1', 'hand2'))):
+            warnings.append('%s upper arm: missing joints; keeping fitted pose' % side)
+            continue
+        world = src.matrix_world @ arm.matrix
+        deform = world @ arm.bone.matrix_local.inverted()
+        posed_axis = deform.to_3x3() @ (elbow.bone.head_local - arm.bone.head_local)
+        native_axis = (_rest_wpos(original, 'hand2' + ts)
+                       - _rest_wpos(original, 'hand1' + ts))
+        if min(posed_axis.length, native_axis.length) < 1e-6:
+            warnings.append('%s upper arm: degenerate axis; keeping fitted pose' % side)
+            continue
+        saved = {bone.name: (src.matrix_world @ bone.matrix).copy()
+                 for bone in [elbow] + list(elbow.children_recursive)}
+        # Premultiply only a swing. Keep this side's transverse scale and
+        # axial roll instead of averaging the two source skin transforms.
+        swing = posed_axis.rotation_difference(native_axis).to_matrix()
+        linear = swing @ deform.to_3x3()
+        transform = linear.to_4x4()
+        transform.translation = world.translation - linear @ arm.bone.head_local
+        arm.matrix = inv @ transform @ arm.bone.matrix_local
+        bpy.context.view_layer.update()
+        for name in sorted(saved, key=lambda n: len(src.pose.bones[n].parent_recursive)):
+            src.pose.bones[name].matrix = inv @ saved[name]
+            bpy.context.view_layer.update()
+        lower_error = max(abs((src.matrix_world @ src.pose.bones[n].matrix)[i][j]-m[i][j])
+                          for n, m in saved.items() for i in range(4) for j in range(4))
+        if lower_error > 2e-4:
+            warnings.append('%s upper arm: lower-chain residual %.6g' % (side, lower_error))
+        details[side] = {'swing_degrees': math.degrees(posed_axis.angle(native_axis)),
+                         'lower_chain_error': lower_error}
+    src['mowas2_upper_arm_deform_policy'] = 'independent_source_arm_axes'
+    src['mowas2_standard_mmd_arm_pose_warnings'] = json.dumps(warnings)
+    for message in warnings:
+        print('[arm-mmd] WARNING:', message)
+    print('[arm-mmd] independent upper-arm axes:', details)
+    return details
+
+
+def goh_symmetrize_standard_upper_arm_deformation(src, tgt):
+    """Legacy API: fit each side without forcing source symmetry."""
+    return goh_align_standard_upper_arm_deformation(src, tgt)
+
+
+def goh_finalize_standard_mmd_arm_pose(src, tgt):
+    """Capture hand frames before continuous arm skinning at the freeze boundary.
+
+    The skin solver replaces the temporary upper/forearm axes after this call.
+    It distributes the length change over the anatomical segment and never
+    propagates nonuniform scale through the source bone hierarchy.
+    """
+    details = {'version': STANDARD_MMD_DEFORM_SEGMENTS_VERSION,
+               'policy': 'continuous_anatomical_skin_segments',
+               'forced_segment_scale': False}
+    frames = {}
+    for side in ('l', 'r'):
+        arm = src.pose.bones.get('Arm_' + side.upper())
+        elbow = src.data.bones.get('Elbow_' + side.upper())
+        if (arm is None or elbow is None
+                or not all(n + side in tgt.data.bones for n in ('hand2', 'hand_rot1'))):
+            continue
+        upper_head = src.matrix_world @ arm.head
+        upper_end = src.matrix_world @ arm.matrix @ arm.bone.matrix_local.inverted() @ elbow.head_local
+        frames[side] = {'upper_head': list(upper_head), 'upper_end': list(upper_end),
+                        'fore_head': list(_rest_wpos(tgt, 'hand2' + side)),
+                        'wrist': list(_rest_wpos(tgt, 'hand_rot1' + side))}
+        palm = next((n + side for n in ('palm3', 'palm2', 'palm1')
+                     if n + side in tgt.data.bones), None)
+        frames[side]['palm_end'] = list(_rest_wtail(tgt, palm) if palm else _rest_wpos(tgt, 'hand_rot1' + side))
+    frame_json = json.dumps(frames, sort_keys=True)
+    scene = _scene_for_objects(src, tgt)
+    for obj in (scene.objects if scene is not None else ()):
+        if obj.type == 'MESH' and any(
+                mod.type == 'ARMATURE' and mod.object is src
+                for mod in obj.modifiers):
+            obj['mowas2_frozen_arm_geometry_frame'] = frame_json
+            obj['mowas2_standard_mmd_deform_segments_version'] = STANDARD_MMD_DEFORM_SEGMENTS_VERSION
+            obj['mowas2_standard_mmd_deform_segments'] = json.dumps(details, sort_keys=True)
+    print('[arm-mmd] hand frames captured; continuous arm skinning at freeze')
+
+
+def _place_standard_mmd_segment(src, name, endpoint, head, tail):
+    """Solve an anatomical segment in parent space without matrix shear.
+
+    Assigning world-axis scale through a nonuniform parent loses shear during
+    Blender's TRS decomposition and can diverge. Solve the endpoint in the
+    actual parent/rest frame instead, changing one dominant local scale axis
+    and the minimum necessary rotation. Bone display tails are irrelevant.
+    """
+    pb = src.pose.bones[name]
+    rest = pb.bone.matrix_local
+    kwargs = ({'parent_matrix': pb.parent.matrix,
+               'parent_matrix_local': pb.parent.bone.matrix_local}
+              if pb.parent else {})
+    frame = pb.bone.convert_local_to_pose(Matrix.Identity(4), rest, **kwargs)
+    to_local = (src.matrix_world @ frame).inverted()
+    local_head = to_local @ head
+    target = (to_local @ tail) - local_head
+    point = rest.inverted() @ src.data.bones[endpoint].head_local
+    if point.length < 1e-6 or target.length < 1e-6:
+        raise RuntimeError('Degenerate standard PMX segment: ' + name)
+    _location, rotation, scale = pb.matrix_basis.decompose()
+    dominant = max(range(3), key=lambda i: abs(point[i] * scale[i]))
+    other = sum((point[i] * scale[i]) ** 2 for i in range(3) if i != dominant)
+    if target.length_squared > other + 1e-10:
+        scale[dominant] = math.copysign(
+            math.sqrt(target.length_squared - other) / abs(point[dominant]),
+            scale[dominant])
+    else:
+        # A very short custom target cannot retain the transverse component.
+        current = Vector(tuple(point[i] * scale[i] for i in range(3)))
+        scale *= target.length / current.length
+    current = rotation @ Vector(tuple(point[i] * scale[i] for i in range(3)))
+    rotation = current.rotation_difference(target) @ rotation
+    pb.matrix_basis = (Matrix.Translation(local_head)
+                       @ rotation.to_matrix().to_4x4()
+                       @ Matrix.Diagonal((*scale, 1.0)))
+    bpy.context.view_layer.update()
+    end = src.matrix_world @ pb.matrix @ rest.inverted() @ src.data.bones[endpoint].head_local
+    return {'changed': 1, 'head_err': (_pose_head_world(src, name) - head).length,
+            'tail_err': (end-tail).length}
+
+
+def goh_align_standard_mmd_deform_segments(src, tgt, mirrored=False):
+    """Diagnostic-only endpoint solver; NOT part of the production pipeline.
+
+    This can severely stretch upper arms despite near-zero endpoint errors.
+    Make the skinning transforms meet, not merely the translated joints.
+
+    Standard PMX Elbow may be a child of ArmTwist, and helper bone tails are
+    arbitrary. Use the next anatomical joint in REST space as the endpoint.
+    Scaling Elbow to fix the upper-arm length left Arm and all its weighted
+    twist children short; translating Elbow then hid that gap in joint tests.
+    Keep the solved wrist/finger world matrices when repairing their parents.
+    """
+    if detect_source_mode(src=src, tgt=tgt) != 'mmd':
+        return {'changed': 0, 'reason': 'not standard MMD'}
+    details = {}
+    for side in ('L', 'R'):
+        ts = ('r' if side == 'L' else 'l') if mirrored else side.lower()
+        arm, elbow, wrist = (name + '_' + side for name in ('Arm', 'Elbow', 'Wrist'))
+        if not all(n in src.pose.bones for n in (arm, elbow, wrist)):
+            continue
+        if not all(n + ts in tgt.data.bones for n in ('hand1', 'hand2', 'hand_rot1')):
+            continue
+        wrist_pb = src.pose.bones[wrist]
+        hand = [wrist_pb] + list(wrist_pb.children_recursive)
+        saved_hand = [(b.name, b.matrix.copy()) for b in hand]
+        targets = [_rest_wpos(tgt, n + ts) for n in ('hand1', 'hand2', 'hand_rot1')]
+        # ShoulderP/C are cancel/control bones, not anatomical segments.
+        # Repair the weighted clavicle's endpoint while keeping its root.
+        shoulder = 'Shoulder_' + side
+        if shoulder in src.pose.bones:
+            info = _place_standard_mmd_segment(
+                src, shoulder, arm, _pose_head_world(src, shoulder), targets[0])
+            details[shoulder] = info
+        for bone, next_bone, head, tail in (
+                (arm, elbow, targets[0], targets[1]),
+                (elbow, wrist, targets[1], targets[2])):
+            details[bone] = _place_standard_mmd_segment(
+                src, bone, next_bone, head, tail)
+        # Parent-first restoration preserves the existing palm/finger solve.
+        for name, matrix in saved_hand:
+            src.pose.bones[name].matrix = matrix
+            bpy.context.view_layer.update()
+        _translate_pose_head_to(src, wrist, targets[2])
+    failures = {n: d for n, d in details.items()
+                if max(d.get('head_err', 0), d.get('tail_err', 0)) > 2e-4}
+    if failures:
+        raise RuntimeError('Standard PMX deform-segment alignment failed: %s' % failures)
+    scene = _scene_for_objects(src, tgt)
+    for obj in (scene.objects if scene is not None else ()):
+        if obj.type == 'MESH' and any(m.type == 'ARMATURE' and m.object == src
+                                      for m in obj.modifiers):
+            obj['mowas2_standard_mmd_deform_segments_version'] = 1
+            obj['mowas2_standard_mmd_deform_segments'] = json.dumps(details, sort_keys=True)
+    print('[arm-mmd] continuous deform segments:', details)
+    return {'changed': len(details), 'bones': details}
+
+
+def _goh_arm_end_pairs(mirrored=False):
+    """Elbow → hand2, Wrist → hand_rot1. hand1 inferred from hand2 side."""
+    if mirrored:
+        return (
+            ('Elbow_L', 'hand2r', 'Wrist_L', 'hand_rot1r', 'hand1r'),
+            ('Elbow_R', 'hand2l', 'Wrist_R', 'hand_rot1l', 'hand1l'),
+        )
+    return (
+        ('Elbow_L', 'hand2l', 'Wrist_L', 'hand_rot1l', 'hand1l'),
+        ('Elbow_R', 'hand2r', 'Wrist_R', 'hand_rot1r', 'hand1r'),
+    )
+
+
+def _src_driven_mesh(src):
+    if src is None:
+        return None
+    scene = _scene_for_objects(src)
+    if scene is None:
+        return None
+    for obj in scene.objects:
+        if obj.type != 'MESH':
+            continue
+        if any(mod.type == 'ARMATURE' and mod.object is src
+               for mod in obj.modifiers):
+            return obj
+    return None
+
+
+def _group_weight_by_name(vertex, groups, name):
+    group = groups.get(name)
+    if group is None:
+        return 0.0
+    for assignment in vertex.groups:
+        if assignment.group == group.index:
+            return float(assignment.weight)
+    return 0.0
+
+
+def _vertex_chest_blocked(vertex, groups):
+    """True when torso weights dominate — arm remaps must not drag the chest."""
+    chest = 0.0
+    for name in ('body', 'ik_updown', 'ik_leftright', 'UpperBody', 'UpperBody2'):
+        chest += _group_weight_by_name(vertex, groups, name)
+    arm = 0.0
+    for name in groups:
+        lower = name.lower()
+        if lower.startswith(('arm', 'elbow', 'hand', 'wrist', 'palm',
+                             'finger', 'clavicle')):
+            arm += _group_weight_by_name(vertex, groups, name)
+    return chest >= 0.28 and chest >= arm
+
+
+def _aim_pose_bone_at(arm, name, target_world):
+    """Rotate a pose bone around its head so the tail aims at target. No scale."""
+    if name not in arm.pose.bones:
+        return 0
+    pb = arm.pose.bones[name]
+    world_mat = arm.matrix_world
+    world_inv = world_mat.inverted()
+    bpy.context.view_layer.update()
+    head = world_mat @ pb.head
+    tail = world_mat @ pb.tail
+    source_dir = tail - head
+    target_dir = target_world - head
+    if source_dir.length < 1e-6 or target_dir.length < 1e-6:
+        return 0
+    rotation = source_dir.rotation_difference(target_dir)
+    if abs(rotation.angle) < 1e-6:
+        return 0
+    rot_mat = rotation.to_matrix().to_4x4()
+    posed = world_mat @ pb.matrix
+    pb.matrix = world_inv @ (
+        Matrix.Translation(head) @ rot_mat
+        @ Matrix.Translation(-head) @ posed)
+    bpy.context.view_layer.update()
+    return 1
+
+
+def goh_hard_align_arm_bone_ends(src, tgt, mirrored=False):
+    """Seat animation joints; do not touch ShoulderC/ArmTwist/fingers.
+
+    Elbow onto hand2 (head and tail). Wrist HEAD onto hand_rot1 only —
+    scaling Wrist onto the tail collapses finger children (squid hands).
+    Arm is already on hand1 from the length/rest snap; moving ShoulderC
+    (parent of Arm) or ArmTwist afterwards drags the whole hand off.
+    """
+    if src is None or tgt is None:
+        return {'changed': 0, 'skipped': 'missing armatures'}
+    report = {}
+    changed = 0
+    for elbow, hand2, wrist, hand_rot, _hand1 in _goh_arm_end_pairs(mirrored):
+        if elbow in src.pose.bones and hand2 in tgt.data.bones:
+            info = _place_pose_bone_ends(
+                src, elbow,
+                _rest_wpos(tgt, hand2),
+                _rest_wtail(tgt, hand2))
+            report[elbow] = {
+                'target': hand2,
+                'head_err': round(float(info.get('head_err', 0.0)), 6),
+                'tail_err': round(float(info.get('tail_err', 0.0)), 6),
+                'clamped': bool(info.get('clamped')),
+            }
+            changed += int(info.get('changed', 0) or 0)
+        if wrist in src.pose.bones and hand_rot in tgt.data.bones:
+            moved = _translate_pose_head_to(
+                src, wrist, _rest_wpos(tgt, hand_rot))
+            head = _pose_head_world(src, wrist)
+            err = (head - _rest_wpos(tgt, hand_rot)).length
+            report[wrist] = {
+                'target': hand_rot,
+                'head_err': round(float(err), 6),
+                'head_only': True,
+            }
+            changed += int(moved)
+    if report:
+        print('[arm-ends] Elbow↔hand2 both ends, Wrist head-only:', report)
+    return {'changed': changed, 'bones': report}
+
+
+def _rotate_pose_around(arm, name, pivot_world, axis, angle_rad):
+    if abs(angle_rad) < 1e-6 or axis.length < 1e-8:
+        return 0
+    pb = arm.pose.bones[name]
+    world = arm.matrix_world @ pb.matrix
+    R = Matrix.Rotation(angle_rad, 4, axis.normalized())
+    pb.matrix = arm.matrix_world.inverted() @ (
+        Matrix.Translation(pivot_world) @ R
+        @ Matrix.Translation(-pivot_world) @ world)
+    bpy.context.view_layer.update()
+    return 1
+
+
+def _frame_from_axis_normal(origin, along, normal):
+    """4x4 whose Z is *along*, X is the palm normal, origin at *origin*."""
+    z = along.normalized()
+    x = normal - z * normal.dot(z)
+    if x.length < 1e-6:
+        x = z.orthogonal()
+    x.normalize()
+    y = z.cross(x)
+    if y.length < 1e-6:
+        y = z.orthogonal()
+        x = y.cross(z).normalized()
+        y = z.cross(x)
+    else:
+        y.normalize()
+    mat = Matrix.Identity(4)
+    mat.col[0][:3] = x
+    mat.col[1][:3] = y
+    mat.col[2][:3] = z
+    mat.translation = origin
+    return mat
+
+
+def _goh_palm_normal(tgt, side, along):
+    along = along.normalized()
+    palm = 'palm1' + side
+    if palm in tgt.data.bones:
+        rot = (tgt.matrix_world @ tgt.data.bones[palm].matrix_local).to_3x3()
+        axes = [rot.col[i].normalized() for i in range(3)]
+        normal = min(axes, key=lambda axis: abs(axis.dot(along)))
+        normal = normal - along * normal.dot(along)
+        if normal.length > 1e-6:
+            return normal.normalized()
+    p3 = 'palm3' + side
+    wr = 'hand_rot1' + side
+    if p3 in tgt.data.bones and wr in tgt.data.bones:
+        bend = ((tgt.matrix_world @ tgt.data.bones[p3].head_local)
+                - (tgt.matrix_world @ tgt.data.bones[wr].head_local))
+        normal = along.cross(bend)
+        if normal.length > 1e-6:
+            return normal.normalized()
+    return along.orthogonal().normalized()
+
+
+def _source_palm_normal(src, side, along):
+    along = along.normalized()
+    index = _finger_bones(src, 'IndexFinger', side)
+    little = _finger_bones(src, 'LittleFinger', side)
+    if index and little:
+        a = src.matrix_world @ src.pose.bones[index[0]].head
+        b = src.matrix_world @ src.pose.bones[little[0]].head
+        width = a - b
+        width = width - along * width.dot(along)
+        normal = along.cross(width)
+        if normal.length > 1e-6:
+            return normal.normalized()
+    wrist = 'Wrist_' + side
+    if wrist in src.pose.bones:
+        rest = (src.matrix_world
+                @ src.pose.bones[wrist].bone.matrix_local).to_3x3()
+        posed = (src.matrix_world @ src.pose.bones[wrist].matrix).to_3x3()
+        local = rest.inverted() @ Vector((0.0, 0.0, -1.0))
+        world = (posed @ local)
+        world = world - along * world.dot(along)
+        if world.length > 1e-6:
+            return world.normalized()
+    return along.orthogonal().normalized()
+
+
+def goh_match_mmd_arm_to_goh_rest(src, tgt, mirrored=False):
+    """Translate MMD Elbow/Wrist heads onto GOH hand2/hand_rot1. No roll.
+
+    t15 rolled Wrist to a guessed GOH palm1 normal and twisted the left hand
+    -83°. Orientation is the workshop palm-down roll (world -Z on Arm). This
+    only closes the head-vs-matrix.translation gap so the freeze sits on the
+    GOH joints.
+    """
+    if src is None or tgt is None:
+        return {'changed': 0}
+    changed = 0
+    report = {}
+    for source_side in ('L', 'R'):
+        target_side = (('r' if source_side == 'L' else 'l')
+                       if mirrored else source_side.lower())
+        elbow_n = 'Elbow_' + source_side
+        wrist_n = 'Wrist_' + source_side
+        h2_n = 'hand2' + target_side
+        wr_n = 'hand_rot1' + target_side
+        if (elbow_n not in src.pose.bones or wrist_n not in src.pose.bones
+                or h2_n not in tgt.data.bones or wr_n not in tgt.data.bones):
+            continue
+        dst_elbow = tgt.matrix_world @ tgt.data.bones[h2_n].head_local
+        dst_wrist = tgt.matrix_world @ tgt.data.bones[wr_n].head_local
+        changed += _translate_pose_head_to(src, elbow_n, dst_elbow)
+        changed += _translate_pose_head_to(src, wrist_n, dst_wrist)
+        report[target_side] = {
+            'elbow_err': round(float(
+                (_pose_head_world(src, elbow_n) - dst_elbow).length), 4),
+            'wrist_err': round(float(
+                (_pose_head_world(src, wrist_n) - dst_wrist).length), 4),
+        }
+    if report:
+        print('[arm] GOH rest snap (heads only, no roll):', report)
+    return {'changed': changed, 'sides': report}
+
+
+def _source_arm_group_names(source_side, segment='upper'):
+    """Vertex-group candidates for one arm segment, covering KK
+    (cf_j/cf_d/cf_s), MMD (Arm/Elbow/Wrist) and the twist chains.
+
+    Measured on a real KK run: the cf_j / Arm / ArmTwist / Elbow groups are all
+    EMPTY, and upper-arm weight actually lives on ArmTwist1/2/3 while forearm
+    lives on HandTwist1/2/3.  A pass that asks only for ``Arm_L`` / ``Elbow_L``
+    therefore runs on an empty group and silently does nothing.
+    """
+    if segment == 'upper':
+        return ('Arm_' + source_side, 'cf_j_arm_' + source_side,
+                'cf_d_arm_' + source_side, 'cf_s_arm_' + source_side,
+                'ArmTwist_' + source_side, 'ArmTwist1_' + source_side,
+                'ArmTwist2_' + source_side, 'ArmTwist3_' + source_side,
+                'arm_' + source_side.lower())
+    if segment == 'elbow':
+        return ('Elbow_' + source_side, 'ElbowD_' + source_side,
+                'cf_j_elbo_' + source_side, 'cf_d_elbo_' + source_side,
+                'cf_s_elbo_' + source_side, 'cf_s_elboback_' + source_side,
+                'elbow_' + source_side.lower())
+    if segment == 'forearm':
+        return ('HandTwist_' + source_side, 'HandTwist1_' + source_side,
+                'HandTwist2_' + source_side, 'HandTwist3_' + source_side,
+                'cf_j_elbo_' + source_side, 'cf_d_elbo_' + source_side)
+    if segment == 'wrist':
+        return ('Wrist_' + source_side, 'cf_j_wrist_' + source_side,
+                'cf_s_hand_' + source_side, 'cf_d_hand_' + source_side,
+                'wrist_' + source_side.lower())
+    return ()
+
+
+def _livest_group(groups, names, mesh):
+    """Return the candidate vertex group carrying the most weight.
+
+    ``first_group`` / ``groups.get`` return the first name that EXISTS, which
+    on a twist-chain rig is often an empty group (Arm_L / Elbow_L).  Pick the
+    group that actually carries vertices instead; returns None when all the
+    candidates are empty.
+    """
+    present = [(groups[name].index, groups[name]) for name in names
+               if name in groups]
+    if not present:
+        return None
+    if len(present) == 1:
+        return present[0][1]
+    id_to_pos = {gid: i for i, (gid, _g) in enumerate(present)}
+    counts = [0] * len(present)
+    for vertex in mesh.data.vertices:
+        seen = {}
+        for assignment in vertex.groups:
+            pos = id_to_pos.get(assignment.group)
+            if pos is not None:
+                seen[pos] = seen.get(pos, 0.0) + float(assignment.weight)
+        for pos, total in seen.items():
+            if total >= 0.25:
+                counts[pos] += 1
+    best = max(range(len(present)), key=lambda i: counts[i])
+    if counts[best] <= 0:
+        return None
+    return present[best][1]
+
+
 def goh_retarget_mmd_forearm_geometry(mesh, src, tgt, mirrored=False,
                                       source_mode=None, force=False):
-    """Map each frozen MMD forearm to the target segment without tearing wrists.
+    """Map each frozen MMD forearm onto the GOH rest; keep source hands.
 
-    Directly translating the source Wrist child bone makes differently weighted
-    forearm/hand shells separate at their shared visual seam. Instead, keep the
-    aligned elbow fixed and apply one continuous spatial map to every vertex in
-    its forearm/hand capsule, regardless of material or vertex group:
+    t7 (妮基塔, good palm) vs t16 (twisted): scaling the palm onto GOH
+    palm3 reshaped/twisted the hand. Directly translating Wrist also tears
+    the forearm/hand seam. Keep the aligned elbow fixed and map:
 
     * elbow→wrist axial coordinates scale to target hand2→hand_rot1;
-    * beyond the wrist the slope returns to 1, preserving hand length;
+    * beyond the wrist the slope is 1, preserving source hand length/shape
+      (t7 / workshop 3799531858 v1);
     * radial coordinates only rotate with the forearm, preserving thickness.
 
     The target rest skeleton is never edited. KK/KKS keep their established
     branch; this repair is for standard MMD/GF2 sources only.
     """
-    version = 1
+    version = MMD_FOREARM_RETARGET_VERSION
     if mesh is None or src is None or tgt is None or mesh.type != 'MESH':
         return {'changed': 0, 'skipped': 'missing mesh/source/target'}
     if not force and int(mesh.get('mowas2_forearm_retarget_version', 0)) >= version:
@@ -7644,9 +11872,15 @@ def goh_retarget_mmd_forearm_geometry(mesh, src, tgt, mirrored=False,
     source_mode = source_mode or detect_source_mode(tgt=tgt, src=src)
     if source_mode != 'mmd':
         return {'changed': 0, 'skipped': source_mode}
+    if not STANDARD_MMD_ARM_SHOULDER_ENABLED and not force:
+        # 打 marker，否则 _align_options_changed 会一直判定"版本旧"→ 反复重建。
+        mesh['mowas2_forearm_retarget_version'] = MMD_FOREARM_RETARGET_VERSION
+        return {'changed': 0,
+                'skipped': 'standard-MMD forearm retarget off (arm rebuild)'}
 
     mesh_world = mesh.matrix_world.copy()
     mesh_inv = mesh_world.inverted_safe()
+    groups = {group.name: group for group in mesh.vertex_groups}
     used = set()
     total = 0
     details = {}
@@ -7679,11 +11913,13 @@ def goh_retarget_mmd_forearm_geometry(mesh, src, tgt, mirrored=False,
         for vertex in mesh.data.vertices:
             if vertex.index in used:
                 continue
+            if _vertex_chest_blocked(vertex, groups):
+                continue
             position = mesh_world @ vertex.co
             relative = position - elbow
             axial = relative.dot(axis)
             radial = relative - axis * axial
-            if (axial < -0.05 or axial > source_len + hand_reach
+            if (axial < 0.02 or axial > source_len + hand_reach
                     or radial.length > radial_limit):
                 continue
 
@@ -7692,8 +11928,6 @@ def goh_retarget_mmd_forearm_geometry(mesh, src, tgt, mirrored=False,
             else:
                 mapped_axial = target_len + (axial - source_len)
             mapped = elbow + rotation @ (radial + axis * mapped_axial)
-            # The mapping is already identity at the elbow; this short ramp also
-            # avoids touching tiny negative projections from the upper-arm cap.
             blend = (max(0.0, min(1.0, (axial + 0.05) / 0.25))
                      if axial < 0.20 else 1.0)
             mapped = position.lerp(mapped, blend)
@@ -7714,7 +11948,8 @@ def goh_retarget_mmd_forearm_geometry(mesh, src, tgt, mirrored=False,
             'angle_deg': math.degrees(source_vec.angle(target_vec)),
             'moved': moved,
             'max_displacement': max_displacement,
-            'mapped_wrist_error': (mapped_wrist - desired).length,
+            'mapped_wrist_error': float((mapped_wrist - desired).length),
+            'hand_scale': 1.0,
         }
 
     mesh['mowas2_forearm_retarget_version'] = version
@@ -7723,9 +11958,220 @@ def goh_retarget_mmd_forearm_geometry(mesh, src, tgt, mirrored=False,
     if total:
         mesh.data.update()
         bpy.context.view_layer.update()
-        print('[wrist-seam] spatial forearm retarget:', details,
-              '| unique vertices', total)
+        print('[wrist-seam] spatial forearm retarget v%d:' % version,
+              details, '| unique vertices', total)
     return {'changed': total, 'details': details}
+
+
+def goh_share_elbow_stretch_geometry(mesh, src, tgt, mirrored=False,
+                                     force=False):
+    """Move the visual elbow a bit toward GOH hand2; share upper+forearm.
+
+    Shoulder and wrist ends stay put. Palm / hand_rot1 vertices are not
+    moved, so GOH bind positions for forearm-end and hand stay. The crease
+    parameter on the mesh shoulder→wrist axis is blended toward the GOH
+    elbow parameter; piecewise linear remap gives each half of the arm
+    its share of that shift.
+    """
+    version = ELBOW_SHARE_VERSION
+    if mesh is None or tgt is None or mesh.type != 'MESH':
+        return {'changed': 0, 'skipped': 'missing mesh/target'}
+    if not ELBOW_SHARE_ENABLED and not force:
+        return {'changed': 0, 'skipped': 'disabled; triangle crease'}
+    if (not STANDARD_MMD_ARM_SHOULDER_ENABLED and not force
+            and str(mesh.get('mowas2_source_mode', '')) != 'kk'):
+        mesh['mowas2_elbow_share_version'] = ELBOW_SHARE_VERSION
+        return {'changed': 0,
+                'skipped': 'standard-MMD elbow share off (arm rebuild)'}
+    if not force and int(mesh.get('mowas2_elbow_share_version', 0)) >= version:
+        return {'changed': 0, 'skipped': 'already applied'}
+    required = ('hand1l', 'hand1r', 'hand2l', 'hand2r',
+                'hand_rot1l', 'hand_rot1r')
+    if not all(name in tgt.data.bones for name in required):
+        return {'changed': 0, 'skipped': 'missing target arm bones'}
+
+    mesh_world = mesh.matrix_world.copy()
+    mesh_inv = mesh_world.inverted_safe()
+    groups = {group.name: group for group in mesh.vertex_groups}
+
+    def group_weight(vertex, group):
+        if group is None:
+            return 0.0
+        for assignment in vertex.groups:
+            if assignment.group == group.index:
+                return float(assignment.weight)
+        return 0.0
+
+    def first_group(*names):
+        for name in names:
+            group = groups.get(name)
+            if group is not None:
+                return group
+        return None
+
+    def centroid(group, threshold=0.35):
+        if group is None:
+            return None
+        points = []
+        for vertex in mesh.data.vertices:
+            if group_weight(vertex, group) >= threshold:
+                points.append(mesh_world @ vertex.co)
+        if len(points) < 8:
+            return None
+        acc = Vector((0.0, 0.0, 0.0))
+        for point in points:
+            acc += point
+        return acc / len(points)
+
+    def palm_weight(vertex, side):
+        total = 0.0
+        for name in ('palm1' + side, 'palm2' + side, 'palm3' + side,
+                     'hand3' + side, 'Wrist_' + side.upper(),
+                     'hand_rot1' + side):
+            total += group_weight(vertex, groups.get(name))
+        return total
+
+    def crease_axial(origin, axis, length, arm_group, elbow_group):
+        rows = []
+        if arm_group is not None and elbow_group is not None:
+            for vertex in mesh.data.vertices:
+                arm_w = group_weight(vertex, arm_group)
+                elb_w = group_weight(vertex, elbow_group)
+                pair = arm_w + elb_w
+                if pair < 0.20:
+                    continue
+                share = elb_w / pair
+                if not 0.35 < share < 0.65:
+                    continue
+                axial = float((mesh_world @ vertex.co - origin).dot(axis))
+                if 0.20 * length < axial < 0.80 * length:
+                    rows.append(axial)
+        if len(rows) >= 8:
+            rows.sort()
+            return rows[len(rows) // 2]
+        buckets = {}
+        for vertex in mesh.data.vertices:
+            relative = mesh_world @ vertex.co - origin
+            axial = float(relative.dot(axis))
+            if axial < 0.20 * length or axial > 0.80 * length:
+                continue
+            radial = float((relative - axis * axial).length)
+            if radial > 2.4:
+                continue
+            key = round(axial / length, 2)
+            buckets.setdefault(key, []).append(radial)
+        profile = []
+        for key, radii in buckets.items():
+            if len(radii) < 8:
+                continue
+            radii.sort()
+            profile.append((key * length, radii[len(radii) // 2]))
+        if not profile:
+            return None
+        return min(profile, key=lambda item: item[1])[0]
+
+    details = {}
+    changed = 0
+    for source_side in ('L', 'R'):
+        target_side = (('r' if source_side == 'L' else 'l')
+                       if mirrored else source_side.lower())
+        hand1 = 'hand1' + target_side
+        hand2 = 'hand2' + target_side
+        hand_rot = 'hand_rot1' + target_side
+        goh_elbow = tgt.matrix_world @ tgt.data.bones[hand2].head_local
+        goh_wrist = tgt.matrix_world @ tgt.data.bones[hand_rot].head_local
+        goh_shoulder = tgt.matrix_world @ tgt.data.bones[hand1].head_local
+        posed_elbow = None
+        elbow_bone = 'Elbow_' + source_side
+        if src is not None and elbow_bone in src.pose.bones:
+            posed_elbow = src.matrix_world @ src.pose.bones[elbow_bone].head
+        target_elbow = posed_elbow if posed_elbow is not None else goh_elbow
+        # Reverted 2026-09-19: the _livest_group refactor made this pass
+        # actually fire on KK (where Arm_L/Elbow_L were empty before), which
+        # distorted arms on export. Restore the original selection so KK keeps
+        # the old no-op behaviour; MMD still resolves via first_group.
+        arm_group = first_group('Arm_' + source_side, hand1)
+        elbow_group = first_group('Elbow_' + source_side,
+                                  'ElbowD_' + source_side, hand2)
+        wrist_group = first_group('Wrist_' + source_side, hand_rot)
+        shoulder_c = centroid(arm_group) or goh_shoulder
+        wrist_c = centroid(wrist_group) or goh_wrist
+        span = wrist_c - shoulder_c
+        length = span.length
+        if length < 1e-4:
+            details[target_side] = {'reason': 'zero arm span'}
+            continue
+        axis = span.normalized()
+        crease = crease_axial(shoulder_c, axis, length, arm_group, elbow_group)
+        if crease is None:
+            details[target_side] = {'reason': 'elbow crease not found'}
+            continue
+        t_c = max(0.18, min(0.82, crease / length))
+        t_e = (target_elbow - shoulder_c).dot(axis) / length
+        t_e = max(0.20, min(0.80, t_e))
+        if abs(t_e - t_c) < 0.03:
+            details[target_side] = {
+                'reason': 'crease already near new elbow',
+                't_crease': round(t_c, 4), 't_elbow': round(t_e, 4)}
+            continue
+        t_new = t_c + (t_e - t_c) * ELBOW_SHARE_BLEND
+        upper_len = max(1e-4, (goh_elbow - goh_shoulder).length)
+        cap = ELBOW_SHARE_CAP * upper_len / length
+        t_new = max(t_c - cap, min(t_c + cap, t_new))
+        if abs(t_new - t_c) < 0.008:
+            details[target_side] = {'reason': 'shift below threshold'}
+            continue
+        radial_limit = max(1.7, min(2.8, length * 0.28))
+        side_changed = 0
+        max_move = 0.0
+        for vertex in mesh.data.vertices:
+            if palm_weight(vertex, target_side) >= 0.25:
+                continue
+            if _vertex_chest_blocked(vertex, groups):
+                continue
+            position = mesh_world @ vertex.co
+            relative = position - shoulder_c
+            axial = float(relative.dot(axis))
+            t = axial / length
+            if t < -0.04 or t > 0.96:
+                continue
+            radial = relative - axis * axial
+            if radial.length > radial_limit:
+                continue
+            if t <= t_c:
+                t_mapped = t * (t_new / t_c) if t_c > 1e-6 else t_new
+            else:
+                t_mapped = t_new + (t - t_c) * (1.0 - t_new) / max(1e-6, 1.0 - t_c)
+            fade = 1.0
+            if t < 0.10:
+                fade = _smoothstep01(t / 0.10)
+            elif t > 0.88:
+                fade = _smoothstep01((0.96 - t) / 0.08)
+            t_mapped = t + (t_mapped - t) * fade
+            mapped = shoulder_c + axis * (t_mapped * length) + radial
+            displacement = (mapped - position).length
+            if displacement <= 1e-7:
+                continue
+            vertex.co = mesh_inv @ mapped
+            side_changed += 1
+            changed += 1
+            max_move = max(max_move, displacement)
+        details[target_side] = {
+            't_crease': round(t_c, 4),
+            't_elbow': round(t_e, 4),
+            't_new': round(t_new, 4),
+            'vertices': side_changed,
+            'max_displacement': round(float(max_move), 6),
+        }
+
+    mesh['mowas2_elbow_share_version'] = version
+    mesh['mowas2_elbow_share_details'] = json.dumps(details, sort_keys=True)
+    if changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[elbow-share] upper/forearm split toward GOH elbow: %d | %s'
+          % (changed, details))
+    return {'changed': changed, 'details': details}
 
 
 def goh_retarget_standard_mmd_upper_arm_geometry(mesh, src, tgt,
@@ -7752,6 +12198,11 @@ def goh_retarget_standard_mmd_upper_arm_geometry(mesh, src, tgt,
             or str(mesh.get('mowas2_source_mode', '') or detect_source_mode(
                 tgt=tgt, src=src)) != 'mmd'):
         return {'changed': 0, 'reason': 'not standard four-stage MMD'}
+    if not STANDARD_MMD_ARM_SHOULDER_ENABLED and not force:
+        mesh['mowas2_standard_mmd_arm_segment_version'] = \
+            STANDARD_MMD_ARM_SEGMENT_VERSION
+        return {'changed': 0,
+                'reason': 'standard-MMD upper-arm retarget off (arm rebuild)'}
 
     mesh_world = mesh.matrix_world.copy()
     mesh_inv = mesh_world.inverted_safe()
@@ -7825,9 +12276,11 @@ def goh_retarget_standard_mmd_upper_arm_geometry(mesh, src, tgt,
             details[target_side] = {'reason': 'zero upper-arm length'}
             continue
         axis = (elbow - shoulder).normalized()
-        arm_group = groups.get('Arm_' + source_side) or groups.get(hand1_name)
-        elbow_group = (groups.get('Elbow_' + source_side)
-                       or groups.get('ElbowD_' + source_side))
+        arm_group = _livest_group(
+            groups, list(_source_arm_group_names(source_side, 'upper'))
+            + [hand1_name], mesh)
+        elbow_group = _livest_group(
+            groups, list(_source_arm_group_names(source_side, 'elbow')), mesh)
         # Bound meshes already recentered hand1/hand2 onto GOH hand2, so those
         # groups cannot mark the original crease.
         if elbow_group is not None and elbow_group.name.startswith('hand2'):
@@ -7953,22 +12406,28 @@ def goh_revert_standard_mmd_upper_arm_geometry(mesh, tgt, mirrored=False):
 
 
 def normalize_foot_geometry(mesh, src, tgt, ground_z=GROUND_Z):
-    """按源脚部权重和目标 foot3/地面几何归一脚掌高度。
+    """Ground the source foot while preserving its modeled proportions.
 
-    KK/KKS 模型经过肩高刚性拟合后，鞋/脚掌厚度会随整体比例放大；标准
-    MMD 在 GFA 上身/头部修正后也可能重新下沉。GFA 的
-    骨段对齐只保证 Ankle 头点，不会改变脚部网格相对 ankle 的垂直厚度。
-    这里不使用模型名或固定脚高：从源骨层级找 Ankle 后代权重，按每侧
-    frozen 网格的最低点和目标 foot3 head、ground_z 推导压缩比。只改目标
-    rest 空间的脚部顶点，骨骼端点和动画 rest 不动。
+    The foot/ankle descendants form one rigid appendage after the armature pose
+    has been baked.  Earlier versions applied the ground lift through the raw
+    skin weight, so sole vertices moved by the full amount while low-weight
+    instep vertices moved only part way; that sheared the ankle and shortened
+    the visible foot.  v2 keeps every meaningful ankle-descendant vertex on one
+    rigid transform.  The high-confidence foot core only determines the lift,
+    so stray seam weights cannot pull the whole foot down.
+    v3 shares that rigid lift with the calf through a C1 ramp (1 at the ankle,
+    0 at the knee).  A KK lower leg is ~9% shorter than the GOH rest, so the
+    ankle lands above foot3 and the lift is large enough to be visible; moving
+    the ankle descendants alone opened a gap at the calf/foot junction.  The
+    ramp stretches the calf into place instead, which is also the length the
+    original model has, and no cross-section is rescaled.
     """
+    version = FOOT_NORMALIZATION_VERSION
     if mesh is None or src is None or tgt is None or not mesh.vertex_groups:
         return {'changed': 0, 'skipped': 'missing mesh/source/target'}
-    if mesh.get('mowas2_foot_normalized'):
+    if (mesh.get('mowas2_foot_normalized')
+            and int(mesh.get('mowas2_foot_normalization_version', 0)) >= version):
         return {'changed': 0, 'skipped': 'already normalized'}
-    # 脚部尺寸倍率（用户可调）：1.0 保持旧贴地压缩；>1 时把脚/鞋
-    # 往目标 ankle 锚点放大，脚底仍钳制在 ground_z 不陷地。
-    foot_scale = _goh_foot_scale()
 
     def gfa_name(group_name):
         try:
@@ -8006,72 +12465,155 @@ def normalize_foot_geometry(mesh, src, tgt, ground_z=GROUND_Z):
     if not group_side['L'] and not group_side['R']:
         return {'changed': 0, 'skipped': 'no ankle descendant weights'}
 
+    # Calf (knee-side) groups.  The bridge needs them as well: moving only the
+    # ankle descendants is exactly what tore the calf off the foot.
+    calf_side = {'L': set(), 'R': set()}
+    for vg in mesh.vertex_groups:
+        mapped = gfa_name(vg.name)
+        for side in ('L', 'R'):
+            if not mapped.endswith('_' + side):
+                continue
+            if mapped.startswith('Knee') or mapped.startswith('LegTip'):
+                calf_side[side].add(vg.index)
+            elif is_under(vg.name, {'Knee_' + side, 'KneeD_' + side}):
+                calf_side[side].add(vg.index)
+    for side in ('L', 'R'):
+        calf_side[side] -= group_side[side]
+
     world = [mesh.matrix_world @ v.co for v in mesh.data.vertices]
-    corrections = [Vector((0.0, 0.0, 0.0)) for _ in world]
-    influence = [0.0] * len(world)
+    acc = [Vector((0.0, 0.0, 0.0)) for _ in world]
+    # Number of sides that claimed a vertex (1, or 2 on a rare seam).  The
+    # bridge ramp is already inside ``acc``; dividing by it again would undo
+    # the ramp and move every vertex by the full lift.
+    contributions = [0.0] * len(world)
     ratios = {}
     selected = 0
+    bridged = 0
+    operation_scene = _scene_for_objects(mesh, src, tgt)
+    F = _goh_foot_scale(operation_scene)
     for side in ('L', 'R'):
         foot_groups = group_side[side]
+        calf_groups = calf_side[side]
         target_name = 'foot3' + side.lower()
+        knee_name = 'foot2' + side.lower()
         if not foot_groups or target_name not in tgt.pose.bones:
             continue
-        anchor = (tgt.matrix_world @ tgt.pose.bones[target_name].head).copy()
-        # 脚部尺寸倍率（用户可调）：绕「踝-地中点」做三维等比缩放，
-        # 脚掌/鞋的宽度、长度、高度一起随倍率变化；缩放后按该侧
-        # 最低点整体平移，把脚底钳回 ground_z —— 脚变大但绝不陷地。
-        # F=1.0 保持源脚尺寸（不再把脚压扁——旧行为用 0.42 倍压缩
-        # 是"脚和鞋子特别小"的根因）；F>1 更大，F<1 更小。
-        # 踝关节上方 3 单位做高度渐变（factor 从 F 衰减到 1.0），
-        # 大鞋/高筒靴自然向上延伸，不在踝部产生硬折痕。
-        F = _goh_foot_scale()
+        anchor = _rest_wpos(tgt, target_name).copy()
+        knee_pt = None
+        bridge_axis = None
+        bridge_len = 0.0
+        if knee_name in tgt.pose.bones:
+            knee_pt = _rest_wpos(tgt, knee_name).copy()
+            segment = anchor - knee_pt
+            bridge_len = segment.length
+            if bridge_len > 1e-6:
+                bridge_axis = segment / bridge_len
+        # The scale control remains an intentional, optional shape change.  At
+        # its default 1.0 this reduces to a pure ground translation.
         FADE = 3.0
         weights = {}
         for v in mesh.data.vertices:
             fw = sum(g.weight for g in v.groups if g.group in foot_groups)
-            if fw >= 0.20 and world[v.index].z <= anchor.z + FADE:
+            if fw >= 0.05 and world[v.index].z <= anchor.z + FADE:
                 weights[v.index] = min(1.0, float(fw))
         if not weights:
             continue
         base = Vector((anchor.x, anchor.y, (ground_z + anchor.z) * 0.5))
         targets = {}
         for vi in weights:
-            p = world[vi]
-            dz = p.z - anchor.z
+            point = world[vi]
+            dz = point.z - anchor.z
             if dz > 0.0:
                 fade = max(0.0, 1.0 - dz / FADE)
                 f = 1.0 + (F - 1.0) * fade
             else:
                 f = F
-            targets[vi] = base + (p - base) * f
-        min_z = min(t.z for t in targets.values())
-        lift = ground_z - min_z
-        for vi, fw in weights.items():
-            t = targets[vi].copy()
-            t.z += lift
-            corrections[vi] += t * fw
-            influence[vi] += fw
-            selected += 1
+            targets[vi] = base + (point - base) * f
+
+        # Derive the lift from the high-confidence foot core.  A low-weight
+        # stray seam vertex must not determine the ground plane for the whole
+        # foot, otherwise the ankle gets an avoidable vertical squeeze.
+        core_z = [targets[vi].z for vi, fw in weights.items() if fw >= 0.50]
+        if not core_z:
+            core_z = [target.z for target in targets.values()]
+        lift = ground_z - min(core_z)
         ratios[side] = F
+
+        def _rigid_target(point, u, _F=F, _FADE=FADE, _base=base,
+                          _anchor=anchor, _lift=lift):
+            dz = point.z - _anchor.z
+            if dz > 0.0:
+                fade = max(0.0, 1.0 - dz / _FADE)
+                f = 1.0 + (_F - 1.0) * fade
+            else:
+                f = _F
+            # The optional foot scale must not reach up into the calf; fade it
+            # out with the same bridge parameter so the field stays C1.
+            f = 1.0 + (f - 1.0) * max(0.0, min(1.0, u))
+            target = _base + (point - _base) * f
+            target.z += _lift
+            return target
+
+        for vertex in mesh.data.vertices:
+            vi = vertex.index
+            fw = 0.0
+            cw = 0.0
+            for g in vertex.groups:
+                if g.group in foot_groups:
+                    fw += float(g.weight)
+                elif g.group in calf_groups:
+                    cw += float(g.weight)
+            leg_w = fw + cw
+            if leg_w < FOOT_BRIDGE_MIN_LEG_WEIGHT:
+                continue
+            point = world[vi]
+            u = 1.0
+            if bridge_axis is not None:
+                u = float((point - knee_pt).dot(bridge_axis) / bridge_len)
+            if u >= 1.0:
+                # Foot: one rigid transform, unchanged from v2.
+                w = _smoothstep01((fw - 0.02) / 0.18)
+            else:
+                # Calf bridge: a C1 ramp that is 1 at the ankle and 0 at the
+                # knee.  Every vertex of one ring receives the same shift, so
+                # the modelled cross-section and surface detail survive; only
+                # the junction step disappears.
+                bridge = _smoothstep01(max(0.0, u) ** FOOT_BRIDGE_EXP)
+                w = bridge * _smoothstep01((leg_w - 0.05) / 0.20)
+            if w <= 1e-6:
+                continue
+            delta = _rigid_target(point, u) - point
+            if delta.length <= 1e-9:
+                continue
+            acc[vi] += delta * w
+            contributions[vi] += 1.0
+            if u >= 1.0:
+                selected += 1
+            else:
+                bridged += 1
 
     changed = 0
     inv = mesh.matrix_world.inverted()
-    for vi, inf in enumerate(influence):
-        if inf <= 1e-8:
+    for vi, count in enumerate(contributions):
+        if count <= 1e-8:
             continue
-        target = corrections[vi] / min(1.0, inf)
-        new_world = world[vi].lerp(target, min(1.0, inf))
+        # Average only when a vertex carries both side masks (rare seam case).
+        # The ramp itself is the interpolation weight; re-scaling the shift by
+        # it a second time would move every vertex by the full lift.
+        new_world = world[vi] + acc[vi] / count
         mesh.data.vertices[vi].co = inv @ new_world
         if (new_world - world[vi]).length > 1e-7:
             changed += 1
     mesh.data.update()
     mesh['mowas2_foot_normalized'] = True
-    mesh['mowas2_foot_scale'] = _goh_foot_scale()
+    mesh['mowas2_foot_normalization_version'] = version
+    mesh['mowas2_foot_scale'] = _goh_foot_scale(operation_scene)
     bpy.context.view_layer.update()
-    print('[foot] geometry normalized: vertices=%d ratios=%s ground=%.3f'
-          % (changed, ratios, ground_z))
-    return {'changed': changed, 'ratios': ratios, 'selected': selected}
-
+    print('[foot] geometry grounded: foot=%d calf-bridge=%d moved=%d '
+          'ratios=%s ground=%.3f'
+          % (selected, bridged, changed, ratios, ground_z))
+    return {'changed': changed, 'ratios': ratios, 'selected': selected,
+            'bridged': bridged, 'version': version}
 
 def _merge_weights_to_parent(mesh_obj, arm_obj, bone_name_target_list):
     """未映射骨权重上卷到最近已映射祖先（GFA Step1 RemoveUnusedBones 的
@@ -8080,6 +12622,15 @@ def _merge_weights_to_parent(mesh_obj, arm_obj, bone_name_target_list):
     import numpy as np
     mesh = mesh_obj.data
     num_verts = len(mesh.vertices)
+    target_set = set(bone_name_target_list)
+    for bone in arm_obj.data.bones:
+        if bone.name not in mesh_obj.vertex_groups or bone.name in target_set:
+            continue
+        parent = bone.parent
+        while parent and parent.name not in target_set:
+            parent = parent.parent
+        if parent and mesh_obj.vertex_groups.get(parent.name) is None:
+            mesh_obj.vertex_groups.new(name=parent.name)
     vg_name_to_id = {vg.name: vg.index for vg in mesh_obj.vertex_groups}
     current_w = np.zeros((num_verts, len(mesh_obj.vertex_groups)), dtype=float)
     for vert in mesh.vertices:
@@ -8106,14 +12657,22 @@ def _merge_weights_to_parent(mesh_obj, arm_obj, bone_name_target_list):
                 current_w[mask, parent_idx] += col[mask]
             current_w[:, src_idx] = 0
             merged.add(src_name)
-    row_sums = np.sum(current_w, axis=-1, keepdims=True)
+    # MMD Tools stores edge scale and source vertex order in vertex groups.
+    # They are metadata, not skinning mass: neither normalize their values
+    # nor remove/recreate their zero-valued assignments while casting bones.
+    deform_ids = [vg.index for vg in mesh_obj.vertex_groups
+                  if not vg.name.startswith('mmd_')]
+    deform_w = current_w[:, deform_ids]
+    row_sums = np.sum(deform_w, axis=-1, keepdims=True)
     row_sums[row_sums == 0] = 1.0
-    current_w /= row_sums
-    current_w[current_w < 1e-10] = 0
+    deform_w /= row_sums
+    deform_w[deform_w < 1e-10] = 0
+    current_w[:, deform_ids] = deform_w
     vg_id_to_name = {v: k for k, v in vg_name_to_id.items()}
     for vg in list(mesh_obj.vertex_groups):
-        mesh_obj.vertex_groups.remove(vg)
-    for vg_id in range(current_w.shape[1]):
+        if not vg.name.startswith('mmd_'):
+            mesh_obj.vertex_groups.remove(vg)
+    for vg_id in deform_ids:
         col = current_w[:, vg_id]
         mask = col >= 1e-10
         if mask.any():
@@ -8127,27 +12686,95 @@ def _merge_weights_to_parent(mesh_obj, arm_obj, bone_name_target_list):
 
 def bone_casting(mesh, src):
     """未映射骨权重上卷到最近已映射祖先（必须先跑，否则 cf_s_* 躯干权重全丢）。"""
+    from .source_attachment_weights import prepare_source_attachment_weights
+    prepare_source_attachment_weights(mesh, src)
     mapped = set()
     for b in src.data.bones:
         gfa = resolve_pmx_bone(b.name)
-        # ca_slot06/07 (手铐腕部 slot 骨) 在 pmx_vg_to_gem2 有直接映射 →
-        # 必须保留原组不铸造, 否则会被上卷到前臂 hand2 (手铐不随腕关节转)。
-        if b.name in ('ca_slot06', 'ca_slot07'):
-            mapped.add(b.name)
-            continue
         if gfa and GFA_TO_GEM2_TARGET.get(gfa) is not None:
             mapped.add(b.name)
     return _merge_weights_to_parent(mesh, src, list(mapped))
 
 
+def _recover_missing_bind_weights(mesh, tgt, weights, valid):
+    """Fill unmapped rows from connected skin, same-material skin, then bones."""
+    from mathutils.kdtree import KDTree
+
+    pending = {i for i, mapped in enumerate(valid) if not mapped}
+    report = {'vertices': len(pending), 'adjacent': 0, 'nearest_vertex': 0,
+              'nearest_bone': 0}
+    neighbors = {i: set() for i in pending}
+    for edge in mesh.data.edges:
+        a, b = edge.vertices
+        if a in neighbors:
+            neighbors[a].add(b)
+        if b in neighbors:
+            neighbors[b].add(a)
+    while pending:
+        replacements = {}
+        for i in pending:
+            donors = sorted(j for j in neighbors[i] if valid[j])
+            if donors:
+                replacements[i] = weights[donors].mean(axis=0)
+        if not replacements:
+            break
+        for i, row in replacements.items():
+            weights[i] = row
+            valid[i] = True
+        pending.difference_update(replacements)
+        report['adjacent'] += len(replacements)
+    if not pending:
+        return report
+
+    positions = [mesh.matrix_world @ vertex.co for vertex in mesh.data.vertices]
+    donors = [i for i, mapped in enumerate(valid) if mapped]
+    if donors:
+        materials = {i: set() for i in pending}
+        material_donors = {}
+        for polygon in mesh.data.polygons:
+            pool = material_donors.setdefault(polygon.material_index, set())
+            for i in polygon.vertices:
+                if valid[i]:
+                    pool.add(i)
+                elif i in materials:
+                    materials[i].add(polygon.material_index)
+        trees = {}
+        for i in sorted(pending):
+            key = tuple(sorted(materials[i]))
+            if key not in trees:
+                pool = sorted({j for material in key for j in material_donors[material]}) or donors
+                tree = KDTree(len(pool))
+                for j in pool:
+                    tree.insert(positions[j], j)
+                tree.balance()
+                trees[key] = tree
+            _point, donor, _distance = trees[key].find(positions[i])
+            weights[i] = weights[donor]
+            valid[i] = True
+        report['nearest_vertex'] = len(pending)
+    else:
+        segments = [(TGT_VG_ORDER.index(bone.name),
+                     tgt.matrix_world @ bone.head_local, tgt.matrix_world @ bone.tail_local)
+                    for bone in tgt.data.bones if bone.name in TGT_VG_ORDER]
+
+        def distance(point, segment):
+            _column, head, tail = segment
+            axis = tail - head
+            factor = max(0., min(1., (point - head).dot(axis) / max(axis.length_squared, 1e-20)))
+            return (point - head - axis * factor).length_squared
+
+        for i in sorted(pending):
+            column, _head, _tail = min(segments, key=lambda segment: distance(positions[i], segment))
+            weights[i, column] = 1.
+            valid[i] = True
+        report['nearest_bone'] = len(pending)
+    return report
+
+
 def bind_and_transfer(mesh, tgt, mirrored):
     """绑定目标骨架 + 权重转移（镜像换名 + Wrist→hand_rot1 + top2 归一化）。"""
     import numpy as np
-    mesh.parent = tgt
-    mesh.matrix_parent_inverse = Matrix.Identity(4)
-    mod = mesh.modifiers.new(name='Armature', type='ARMATURE')
-    mod.object = tgt
-
+    operation_scene = _scene_for_objects(mesh, tgt)
     vg_names = [g.name for g in mesh.vertex_groups]
     n_vg = len(vg_names)
     n_verts = len(mesh.data.vertices)
@@ -8160,7 +12787,30 @@ def bind_and_transfer(mesh, tgt, mirrored):
     for ci, name in enumerate(vg_names):
         if name.startswith('mmd_'):
             continue
-        mapping = pmx_vg_to_gem2(name, mirrored)
+        mapping = pmx_vg_to_gem2(name, mirrored, operation_scene)
+        canonical = resolve_pmx_bone(name) or name
+        if (str(mesh.get('mowas2_source_mode', '')) == 'hs2'
+                and canonical in {'Ankle_L', 'Ankle_R', 'AnkleD_L', 'AnkleD_R'}):
+            # HS2 has a real foot subtree: its authored ankle/foot/toe mass
+            # must follow the native foot. The generic GFA 50/50 shin/foot
+            # approximation deforms even a rigid shoe during crouching and
+            # makes the ankle appear to be part of the bending shin. Keep
+            # the source calf/ankle blend; replace only this mapped mass.
+            # Ordinary PMX/KKS mappings and every other joint stay unchanged.
+            side = canonical[-1].lower()
+            if mirrored:
+                side = 'r' if side == 'l' else 'l'
+            mapping = [('foot3' + side, 1.0)]
+        if ((str(mesh.get('mowas2_source_mode', '')) in {'mmd', 'kk'}
+                or mesh.get('gem2_source_game') == 'nz')
+                and canonical in {'HandTwist_L', 'HandTwist_R'}):
+            # NZ ForeArmRoll is an elbow-coincident forearm helper. Giving it
+            # the generic extra palm1 share pulls sleeve/elbow vertices around
+            # a distant palm pivot, then top2 drops real elbow contributions.
+            side = canonical[-1].lower()
+            if mirrored:
+                side = 'r' if side == 'l' else 'l'
+            mapping = [('hand2' + side, 1.0)]
         if mapping is None:
             continue
         for gem2_name, w in mapping:
@@ -8170,6 +12820,25 @@ def bind_and_transfer(mesh, tgt, mirrored):
     for ti, name in enumerate(TGT_VG_ORDER):
         for ci, w in target_cols[name]:
             Tw[:, ti] += W[:, ci] * w
+    if _goh_hand_profile(operation_scene) == 'BALANCED':
+        from .goh_hand_profile import refine_pivot_weights
+        to_mesh = mesh.matrix_world.inverted_safe() @ tgt.matrix_world
+        pivots = {name: np.array(to_mesh @ tgt.data.bones[name].head_local)
+                  for name in ('palm2l', 'palm3l', 'palm2r', 'palm3r')
+                  if name in tgt.data.bones}
+        from .goh_hand_profile import GRIP_REFERENCE
+        reference = mesh.data.attributes.get(GRIP_REFERENCE)
+        if reference is None or len(reference.data) != n_verts:
+            raise RuntimeError('GOH grip reference missing; rebuild from original PMX with step 3')
+        inverse = mesh.matrix_world.inverted_safe()
+        positions = np.array([inverse @ item.vector for item in reference.data])
+        hand_report = refine_pivot_weights(
+            W, [resolve_pmx_bone(name) or name for name in vg_names],
+            Tw, list(TGT_VG_ORDER), positions,
+            pivots, _goh_hand_profile(operation_scene), mirrored)
+        hand_report['reference'] = 'pregrip_world_positions'
+        mesh['gem2_goh_hand_weight_report'] = json.dumps(hand_report, sort_keys=True)
+        print('[hand-profile] pivot weights:', hand_report)
     # GFA Step3 忠实还原映射分配，不做模型名特例、手部单骨强制或
     # GOH 原版形态重映射（ik_leftright 合并/上臂归躯干/脚踝收窄等）。
     # 但不同 PMX 的未映射补充骨可能让映射后的行和小于 1；必须显式按
@@ -8179,17 +12848,19 @@ def bind_and_transfer(mesh, tgt, mirrored):
     row_sum = T2.sum(axis=1)
     valid = row_sum > 1e-8
     T2[valid] /= row_sum[valid, None]
-    if np.any(~valid):
-        T2[~valid, TGT_VG_ORDER.index('body')] = 1.0
+    if not valid.all():
+        recovery = _recover_missing_bind_weights(mesh, tgt, T2, valid)
+        mesh['gem2_bind_weight_recovery'] = json.dumps(recovery, sort_keys=True)
+        print('[bind] automatically recovered missing weights:', recovery)
     # 大角度弯腰（上下身近 90°）时 ik_leftright/ik_updown 两骨大幅错动，
     # 腰腹渐变区顶点被拉开成尖角/撕裂。GOH 原版躯干几乎全部挂在
     # ik_updown（ik_leftright 仅 0-3.5%）。开启后按面板保留比例把
     # ik_leftright 权重按比例并入 ik_updown：不是"拆掉"，而是降低
     # ik_leftright 的拉扯影响，腰腹主体随 ik_updown 转动。默认关闭。
-    if _goh_torso_ik_merge():
+    if _goh_torso_ik_merge(operation_scene):
         idx_lr = TGT_VG_ORDER.index('ik_leftright')
         idx_ud = TGT_VG_ORDER.index('ik_updown')
-        keep = _goh_iklr_keep()
+        keep = _goh_iklr_keep(operation_scene)
         moved = 0
         if keep < 1.0 - 1e-6:
             for i in range(n_verts):
@@ -8207,6 +12878,15 @@ def bind_and_transfer(mesh, tgt, mirrored):
                   '%d verts' % (keep, moved))
     print('[bind] mapped weight sums normalized: valid=%d fallback_body=%d'
           % (int(valid.sum()), int((~valid).sum())))
+    if str(mesh.get('mowas2_source_mode', '')) == 'hs2':
+        from . import hs2_skin_weights
+        T2, skin_report = hs2_skin_weights.project(T2, list(TGT_VG_ORDER))
+        mesh[hs2_skin_weights.PROPERTY] = json.dumps(skin_report, sort_keys=True)
+        print('[hs2-skin] native two-bone shoulder weights:', skin_report)
+    mesh.parent = tgt
+    mesh.matrix_parent_inverse = Matrix.Identity(4)
+    mod = mesh.modifiers.new(name='Armature', type='ARMATURE')
+    mod.object = tgt
     for vg in list(mesh.vertex_groups):
         mesh.vertex_groups.remove(vg)
     vg_objs = [mesh.vertex_groups.new(name=n) for n in TGT_VG_ORDER]
@@ -8217,186 +12897,1747 @@ def bind_and_transfer(mesh, tgt, mirrored):
     bpy.context.view_layer.update()
 
 
-def goh_reweight_standard_mmd_narrow_shoulder(mesh, src, tgt,
-                                                mirrored=False, force=False):
-    """Approximate the frozen narrow shoulder pivot with two GOH skin bones.
+def goh_preserve_narrow_armpit_geometry(mesh, tgt, force=False):
+    """Keep armpits from following plan-C shoulder inset into the torso.
 
-    Static vertex coordinates are never changed. Near each shoulder, part of the
-    existing hand1 weight moves to clavicle so their blended pivot matches the
-    frozen source Arm pivot. The blend fades back to hand1 before the elbow.
+    The frozen mesh already moved with the narrow clavicle/hand1 rest. Outer
+    deltoid/shoulder cap stays inset (animation width); under-arm verts near
+    the joint are slid back by the stored hand1 translation.
     """
-    version = STANDARD_MMD_SHOULDER_ANIM_WEIGHT_VERSION
-    if (not force and
-            int(mesh.get('mowas2_standard_mmd_anim_weight_version', 0)) >= version):
-        return {'changed': 0, 'reason': 'already applied'}
+    version = 1
+    if mesh is None or mesh.type != 'MESH' or tgt is None:
+        return {'changed': 0, 'reason': 'missing mesh/target'}
     if not bool(mesh.get('gem2_narrow_shoulder_mesh')):
         return {'changed': 0, 'reason': 'not plan-C narrow shoulder'}
-    if (src is None or src.type != 'ARMATURE'
-            or 'Arm_L' not in src.pose.bones or 'Arm_R' not in src.pose.bones):
-        return {'changed': 0, 'reason': 'missing source Arm bones'}
+    if (not force
+            and int(mesh.get('mowas2_armpit_preserve_version', 0)) >= version):
+        return {'changed': 0, 'reason': 'already applied'}
+    d_l = float(mesh.get('mowas2_narrow_translate_l', 0.0) or 0.0)
+    d_r = float(mesh.get('mowas2_narrow_translate_r', 0.0) or 0.0)
+    if abs(d_l) <= 1e-6 and abs(d_r) <= 1e-6:
+        return {'changed': 0, 'reason': 'no stored shoulder translate'}
     required = ('clavicle_left', 'hand1l', 'hand2l',
                 'clavicle_right', 'hand1r', 'hand2r')
-    if (tgt is None or tgt.type != 'ARMATURE'
-            or not all(name in tgt.data.bones for name in required)):
-        return {'changed': 0, 'reason': 'missing target shoulder bones'}
     groups = {group.name: group for group in mesh.vertex_groups}
     if not all(name in groups for name in required):
         return {'changed': 0, 'reason': 'missing target shoulder groups'}
+    body_group = groups.get('body')
+    axis_y = tgt.matrix_world.to_3x3() @ Vector((0.0, 1.0, 0.0))
+    if axis_y.length <= 1e-7:
+        return {'changed': 0, 'reason': 'zero armature Y'}
+    axis_y.normalize()
+    world_to_local = mesh.matrix_world.inverted_safe().to_3x3()
 
-    def target_rest_world(name):
+    def world_head(name):
         return tgt.matrix_world @ tgt.data.bones[name].head_local
 
-    lateral = target_rest_world('hand1l') - target_rest_world('hand1r')
-    if lateral.length <= 1e-7:
-        return {'changed': 0, 'reason': 'zero target lateral axis'}
-    lateral.normalize()
     changed = 0
-    per_side = {}
-    for target_side in ('l', 'r'):
-        source_side = (('R' if target_side == 'l' else 'L')
-                       if mirrored else target_side.upper())
-        source_name = 'Arm_' + source_side
-        if source_name not in src.pose.bones:
+    maximum = 0.0
+    for target_side, delta in (('l', d_l), ('r', d_r)):
+        if abs(delta) <= 1e-6:
             continue
-        clavicle_name = 'clavicle_' + ('left' if target_side == 'l' else 'right')
         hand1_name = 'hand1' + target_side
         hand2_name = 'hand2' + target_side
-        clavicle = target_rest_world(clavicle_name)
-        hand1 = target_rest_world(hand1_name)
-        elbow = target_rest_world(hand2_name)
-        desired = src.matrix_world @ src.pose.bones[source_name].head
-        denom = (hand1 - clavicle).dot(lateral)
-        if abs(denom) <= 1e-7:
+        clavicle_name = 'clavicle_' + ('left' if target_side == 'l' else 'right')
+        ids = {
+            'h1': groups[hand1_name].index,
+            'h2': groups[hand2_name].index,
+            'cl': groups[clavicle_name].index,
+            'body': body_group.index if body_group else None,
+        }
+        shoulder = world_head(hand1_name)
+        elbow = world_head(hand2_name)
+        arm_vec = elbow - shoulder
+        arm_len = arm_vec.length
+        if arm_len <= 1e-6:
             continue
-        measured_share = max(0.0, min(1.0,
-            (desired - clavicle).dot(lateral) / denom))
-        # More clavicle than v3 so in-game shoulder width follows the
-        # narrow preview instead of jumping back to GOH rest.
-        ratio = _goh_shoulder_narrow_ratio()
-        hand_share = max(0.05, min(0.48, measured_share * (0.36 + 0.10 * ratio)))
-        arm_axis = elbow - desired
-        arm_length = arm_axis.length
-        arm_len2 = arm_axis.length_squared
-        if arm_len2 <= 1e-7:
+        arm_dir = arm_vec / arm_len
+        up = Vector((0.0, 0.0, 1.0))
+        up = up - arm_dir * up.dot(arm_dir)
+        if up.length <= 1e-7:
             continue
-        arm_direction = arm_axis / arm_length
-        rest_span = (hand1 - clavicle).length
-        # v3 covers the deltoid and proximal upper arm, not only the cap.
-        # The wider radial window makes the virtual pivot visible in-game;
-        # the 3-D fades below keep the rounded silhouette from v2.
-        radial_inner = max(0.55, min(1.20, rest_span * 0.40))
-        radial_outer = max(radial_inner + 0.45,
-                           min(2.20, rest_span * 0.82))
-        up_direction = Vector((0.0, 0.0, 1.0))
-        up_direction -= arm_direction * up_direction.dot(arm_direction)
-        if up_direction.length <= 1e-7:
-            up_direction = lateral.cross(arm_direction)
-        if up_direction.length > 1e-7:
-            up_direction.normalize()
-        top_height = max(0.30, radial_outer * 0.55)
-        group_ids = {name: groups[name].index for name in
-                     (clavicle_name, hand1_name, hand2_name)}
-        kk_mode = str(mesh.get('mowas2_source_mode', '')) == 'kk'
-        side_changed = 0
+        up.normalize()
+        pit_height = max(0.35, arm_len * 0.22)
+        delta_world = axis_y * delta
         for vertex in mesh.data.vertices:
-            weights = {assignment.group: float(assignment.weight)
-                       for assignment in vertex.groups}
-            hand_weight = weights.get(group_ids[hand1_name], 0.0)
-            if hand_weight <= 1e-6:
+            weights = {item.group: float(item.weight) for item in vertex.groups}
+            shoulder_w = (weights.get(ids['h1'], 0.0)
+                          + weights.get(ids['cl'], 0.0))
+            if shoulder_w <= 0.04:
                 continue
-            elbow_weight = weights.get(group_ids[hand2_name], 0.0)
-            if elbow_weight >= 0.45:
+            if weights.get(ids['h2'], 0.0) >= 0.45:
                 continue
             world = mesh.matrix_world @ vertex.co
-            offset = world - desired
-            along = offset.dot(arm_direction)
-            u = along / arm_length
-            if kk_mode:
-                if u <= -0.22 or u >= 0.82:
-                    continue
-            elif u <= -0.35 or u >= 0.72:
+            offset = world - shoulder
+            along = offset.dot(arm_dir)
+            u = along / arm_len
+            if u <= -0.18 or u >= 0.42:
                 continue
-
-            # Two-dimensional rounded field: fade in from the inner shoulder,
-            # fade out toward the elbow, and fade radially away from the arm
-            # axis.  The previous one-dimensional full-strength slab produced
-            # a visible 90-degree shoulder-top hinge during animation.
-            root_t = max(0.0, min(1.0, (u + 0.35) / 0.30))
-            root_fade = root_t * root_t * (3.0 - 2.0 * root_t)
-            distal_t = max(0.0, min(1.0, (u - 0.02) / 0.70))
-            distal_fade = 1.0 - distal_t * distal_t * (3.0 - 2.0 * distal_t)
-            radial = (offset - arm_direction * along).length
-            radial_t = max(0.0, min(1.0,
-                (radial - radial_inner) / (radial_outer - radial_inner)))
-            radial_fade = 1.0 - radial_t * radial_t * (3.0 - 2.0 * radial_t)
-
-            # Fade the top ridge separately.  High cap vertices keep more of
-            # their original hand1 response, rounding the silhouette instead
-            # of rotating the whole shoulder top as one flat slab.
-            height = offset.dot(up_direction)
-            top_t = max(0.0, min(1.0, max(0.0, height) / top_height))
-            top_smooth = top_t * top_t * (3.0 - 2.0 * top_t)
-            # Keep a smooth but non-zero inset on the visible top silhouette;
-            # v2 faded it to zero, rounding the cap but leaving game width wide.
-            top_fade = 0.32 + 0.68 * (1.0 - top_smooth)
-            under_t = max(0.0, min(1.0,
-                max(0.0, -height) / (top_height * 1.5)))
-            under_fade = 1.0 - 0.30 * (
-                under_t * under_t * (3.0 - 2.0 * under_t))
-            elbow_t = max(0.0, min(1.0, elbow_weight / 0.40))
-            elbow_fade = 1.0 - elbow_t * elbow_t * (3.0 - 2.0 * elbow_t)
-            influence = (root_fade * distal_fade * radial_fade
-                         * top_fade * under_fade * elbow_fade)
-            clavicle_weight = weights.get(group_ids[clavicle_name], 0.0)
-            pair_weight = clavicle_weight + hand_weight
-            if pair_weight <= 1e-6:
+            height = offset.dot(up)
+            if height >= -0.02:
                 continue
-            if kk_mode:
-                # Inner cap keeps some clavicle for anim width.  Dump to
-                # hand1 over a longer span so the deltoid top is not a
-                # cliff; the armpit lags that dump so the crease blends.
-                dump_top = _smoothstep01((u - 0.00) / 0.40)
-                dump_pit = _smoothstep01((u - 0.10) / 0.42)
-                under_t = _smoothstep01(
-                    max(0.0, -height) / max(0.28, top_height * 1.15))
-                dump = dump_top * (1.0 - under_t) + dump_pit * under_t
-                if u >= 0.50:
-                    dump = 1.0
-                inner_share = max(0.38, hand_share)
-                desired_hand = pair_weight * (
-                    inner_share + (1.0 - inner_share) * dump)
-                new_hand = hand_weight + (desired_hand - hand_weight) * 0.92
-            else:
-                if influence <= 1e-6:
-                    continue
-                minimum_hand = hand_weight * (
-                    0.18 if hand_weight > 0.60 else 0.10)
-                desired_hand = min(
-                    hand_weight, max(pair_weight * hand_share, minimum_hand))
-                new_hand = hand_weight + (desired_hand - hand_weight) * influence
-            new_hand = min(pair_weight, max(0.0, new_hand))
-            new_clavicle = pair_weight - new_hand
-            if (abs(new_hand - hand_weight) <= 1e-7
-                    and abs(new_clavicle - clavicle_weight) <= 1e-7):
+            under = _smoothstep01(max(0.0, -height) / pit_height)
+            joint = 1.0 - _smoothstep01((u - 0.02) / 0.38)
+            body_w = weights.get(ids['body'], 0.0) if ids['body'] is not None else 0.0
+            fade = under * joint * min(1.0, shoulder_w * 1.35)
+            if body_w > 0.04:
+                fade = min(1.0, fade * (1.0 + 0.55 * body_w))
+            if fade <= 1e-4:
                 continue
-            groups[hand1_name].add([vertex.index], new_hand, 'REPLACE')
-            groups[clavicle_name].add(
-                [vertex.index], new_clavicle, 'REPLACE')
-            side_changed += 1
+            local = world_to_local @ (delta_world * fade)
+            if local.length <= 1e-9:
+                continue
+            vertex.co -= local
             changed += 1
-        per_side[target_side] = {
-            'vertices': side_changed,
-            'hand_share': round(float(hand_share), 6),
-            'desired_pivot': [round(float(value), 6) for value in desired],
-        }
+            maximum = max(maximum, local.length)
+    if changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    mesh['mowas2_armpit_preserve_version'] = version
+    print('[shoulder-C] armpit preserve: %d verts, max %.4f' % (changed, maximum))
+    return {'changed': changed, 'maximum': maximum}
 
-    details = {'version': version, 'changed': changed, 'sides': per_side}
+
+def goh_bridge_standard_mmd_neck_weights(mesh, src, tgt):
+    """Split only the source Neck contribution between head and chest.
+
+    Never collapse existing clavicle/spine weights on the basis of a nonzero
+    Neck weight: a tiny Neck influence on a shoulder vertex must yield a tiny
+    change, not redirect the entire shoulder patch to the chest (v10-v13).
+    The continuous coefficient retains the source transitions at skin pieces.
+    """
+    version = 2
+    if mesh.get('mowas2_source_mode') != 'mmd' or int(mesh.get('mowas2_neck_bridge_version', 0)) >= version:
+        return {'changed': 0}
+    neck_attr = mesh.data.attributes.get('gem2_source_neck_weight')
+    lower_attr = mesh.data.attributes.get('gem2_source_lower_arm_weight')
+    if neck_attr is None or lower_attr is None:
+        raise RuntimeError('标准 PMX 缺少源颈部区域记录，请重新步骤3。')
+    if not all(n in src.pose.bones for n in ('Neck', 'Head')):
+        return {'changed': 0, 'reason': 'missing source neck anchors'}
+    groups = {g.name: g for g in mesh.vertex_groups}
+    if not all(n in groups for n in ('head', 'ik_updown')):
+        return {'changed': 0, 'reason': 'mesh not bound'}
+    base = _pose_head_world(src, 'Neck')
+    top = _pose_head_world(src, 'Head')
+    axis = top-base
+    length2 = axis.length_squared
+    if length2 < 1e-8:
+        return {'changed': 0, 'reason': 'zero neck length'}
+    head_group, chest_group = groups['head'], groups['ik_updown']
+    changed = 0
+    maximum = 0.0
+    for v in mesh.data.vertices:
+        source_neck = min(1.0, max(0.0, neck_attr.data[v.index].value))
+        if source_neck <= 1e-7 or lower_attr.data[v.index].value > 1e-7:
+            continue
+        weights = {g.group: float(g.weight) for g in v.groups}
+        head = weights.get(head_group.index, 0.0)
+        chest = weights.get(chest_group.index, 0.0)
+        world = mesh.matrix_world @ v.co
+        share = _smoothstep01((world-base).dot(axis)/length2)
+        moved = min(head, source_neck)*(1.0-share)
+        if moved <= 1e-7:
+            continue
+        head_group.add([v.index], max(0.0, head-moved), 'REPLACE')
+        chest_group.add([v.index], chest+moved, 'REPLACE')
+        maximum = max(maximum, moved)
+        changed += 1
+    mesh['mowas2_neck_bridge_version'] = version
+    details = {'changed': changed, 'maximum_neck_share_moved': maximum,
+               'policy': 'source_neck_mass_only',
+               'clavicle_and_other_weights_unchanged': True}
+    mesh['mowas2_neck_bridge_details'] = json.dumps(details, sort_keys=True)
+    print('[neck-mmd] source neck contribution only:', details)
+    return details
+
+
+def _snapshot_standard_mmd_narrow_shoulder_weights(mesh, src, tgt,
+                                                mirrored=False, force=False):
+    """Preserve source arm mass and make the local shoulder two-bone safe.
+
+    Width is already baked into geometry. The old extra hand1 -> clavicle/body
+    field folded the cap. Also, a source shoulder may contain both clavicles:
+    top-two reduction can then discard hand1 or switch between left/right
+    clavicle on adjacent rings. Consolidate only that opposite-clavicle mass
+    into the arm's own clavicle in the anatomical shoulder, preserving the
+    source arm/clavicle totals. Central chest, neck and lower arms are excluded.
+    """
+    mode = (str(mesh.get('mowas2_source_mode', '')) if mesh is not None else '')
+    if mode not in {'mmd', 'kk'}:
+        mode = detect_source_mode(src=src, tgt=tgt)
+    version = (STANDARD_MMD_SHOULDER_ANIM_WEIGHT_VERSION if mode == 'kk'
+               else STANDARD_MMD_SHOULDER_SUPPORT_VERSION)
+    if mesh is None or mesh.type != 'MESH':
+        return {'changed': 0, 'reason': 'missing mesh'}
+    stored_version = int(mesh.get('mowas2_standard_mmd_anim_weight_version', 0))
+    if 0 < stored_version < version:
+        raise RuntimeError(
+            'PMX 仍含旧版肩根锁骨补偿，会在持枪时挤出折痕。'
+            '请从原 PMX 执行步骤3重新对齐，再完整导出；不能叠加到旧权重。')
+    if not force and stored_version >= version:
+        return {'changed': 0, 'reason': 'already applied'}
+    groups = {g.name: g for g in mesh.vertex_groups}
+    required = ('hand1l', 'hand1r', 'clavicle_left', 'clavicle_right')
+    if not all(n in groups for n in required):
+        return {'changed': 0, 'reason': 'missing target shoulder groups'}
+    attrs = mesh.data.attributes
+    positions = attrs.get('gem2_source_body_world')
+    neck = attrs.get('gem2_source_neck_weight')
+    lower = attrs.get('gem2_source_lower_arm_weight')
+    shape = json.loads(src.get('mowas2_source_shoulder_shape', '{}')) if src else {}
+    matrices = shape.get('matrices', {})
+    if (positions is None or neck is None or lower is None
+            or not all(n in matrices for n in ('Arm_L', 'Arm_R'))):
+        raise RuntimeError('PMX 缺少源肩部基准，请从原 PMX 重新执行步骤3。')
+    left = Matrix(matrices['Arm_L']).translation
+    right = Matrix(matrices['Arm_R']).translation
+    center = (left + right) * 0.5
+    lateral = left - right
+    half_span = lateral.length * 0.5
+    if half_span <= 1e-6:
+        raise RuntimeError('源 PMX 肩关节间距为零，不能判断左右肩权重。')
+    lateral.normalize()
+    cl_ids = (groups['clavicle_left'].index, groups['clavicle_right'].index)
+    arm_ids = (groups['hand1l'].index, groups['hand1r'].index)
+    baseline = attrs.get('gem2_shoulder_clavicle_base')
+    if baseline is None:
+        baseline = attrs.new(name='gem2_shoulder_clavicle_base',
+                             type='FLOAT_VECTOR', domain='POINT')
+        for vertex in mesh.data.vertices:
+            weights = {g.group: g.weight for g in vertex.groups}
+            baseline.data[vertex.index].vector = (
+                weights.get(cl_ids[0], 0.0), weights.get(cl_ids[1], 0.0), 0.0)
+    changed = 0
+    maximum = 0.0
+    for vertex in mesh.data.vertices:
+        i = vertex.index
+        if neck.data[i].value > 1e-6 or lower.data[i].value > 1e-6:
+            continue
+        weights = {g.group: float(g.weight) for g in vertex.groups}
+        arms = [weights.get(g, 0.0) for g in arm_ids]
+        total_arm = sum(arms)
+        if total_arm <= 1e-6:
+            continue
+        own = 0 if arms[0] >= arms[1] else 1
+        other = 1 - own
+        source_sign = 1.0 if own == 0 else -1.0
+        if mirrored:
+            source_sign = -source_sign
+        side_position = ((positions.data[i].vector - center).dot(lateral)
+                         * source_sign / half_span)
+        # A position field, independent of current pose and width/thickness
+        # sliders, fades through the chest and reaches one before the cap.
+        local = _smoothstep01((side_position - 0.35) / 0.40)
+        ownership = _smoothstep01((abs(arms[0] - arms[1]) / total_arm - 0.80) / 0.20)
+        cl = list(baseline.data[i].vector[:2])
+        moved = cl[other] * local * ownership
+        cl[own] += moved
+        cl[other] -= moved
+        if max(abs(cl[j] - weights.get(cl_ids[j], 0.0)) for j in (0, 1)) <= 1e-7:
+            continue
+        for j, name in enumerate(('clavicle_left', 'clavicle_right')):
+            if cl[j] > 1e-8:
+                groups[name].add([i], cl[j], 'REPLACE')
+            else:
+                groups[name].remove([i])
+        maximum = max(maximum, moved)
+        changed += 1
+    details = {
+        'version': version,
+        'changed': changed,
+        'policy': 'source_arm_mass_with_same_side_shoulder_clavicle',
+        'width_policy': 'aligned_geometry_only',
+        'maximum_opposite_clavicle_moved': maximum,
+    }
     mesh['mowas2_standard_mmd_anim_weight_version'] = version
     mesh['mowas2_standard_mmd_anim_weight_details'] = json.dumps(
         details, sort_keys=True)
-    bpy.context.view_layer.update()
-    print('[shoulder-mmd] animation pivot weights: %d vertices | %s'
-          % (changed, per_side))
+    if changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[shoulder-%s] same-side clavicle pairing: %d vertices; arm mass preserved' % (mode, changed))
+    return {'changed': changed, 'details': details}
+
+
+def goh_preserve_kk_animated_shoulder(mesh, tgt, force=False):
+    """Keep source arm mass; restore older KK animation-pivot corrections.
+
+    Continuous segment freezing is retained. Extra hand1-to-clavicle blending
+    narrowed shoulders but bent the arm, so v34 leaves that compensation off.
+    Upgrade from the saved weights, including zero-clavicle shaft vertices.
+    No geometry or animation/rest matrices are changed.
+    """
+    version = 4
+    key = 'mowas2_kk_animated_shoulder_version'
+    if (mesh is None or tgt is None
+            or str(mesh.get('mowas2_source_mode', '')) != 'kk'):
+        return {'changed': 0, 'reason': 'not KK'}
+    if int(mesh.get('mowas2_kk_arm_pivot_bridge_version', 0)) > 0:
+        raise RuntimeError('KK 模型含实验几何桥接，请从原 PMX 执行步骤3重新对齐。')
+    stored_version = int(mesh.get(key, 0))
+    if not force and stored_version >= version:
+        return {'changed': 0, 'reason': 'already applied'}
+    groups = {g.name: g for g in mesh.vertex_groups}
+    required = ('hand1l', 'hand1r', 'clavicle_left', 'clavicle_right')
+    if not all(name in groups for name in required):
+        raise RuntimeError('KK 缺少目标肩部权重组，请从原 PMX 执行步骤3重新对齐。')
+    attrs = mesh.data.attributes
+    if stored_version > 0 and any(
+            attrs.get('gem2_kk_shoulder_weight_base_' + side) is None
+            for side in ('l', 'r')):
+        raise RuntimeError('KK 旧肩部补偿缺少原始权重基准，请从原 PMX 执行步骤3重新对齐。')
+    changed = 0
+    sides = {}
+    for side in ('l', 'r'):
+        hand = groups['hand1' + side]
+        clavicle = groups['clavicle_' + ('left' if side == 'l' else 'right')]
+        name = 'gem2_kk_shoulder_weight_base_' + side
+        baseline = attrs.get(name)
+        if baseline is None:
+            baseline = attrs.new(name=name, type='FLOAT_VECTOR', domain='POINT')
+            for v in mesh.data.vertices:
+                weights = {g.group: g.weight for g in v.groups}
+                baseline.data[v.index].vector = (
+                    weights.get(hand.index, 0.0),
+                    weights.get(clavicle.index, 0.0), 0.0)
+        count = 0
+        for v in mesh.data.vertices:
+            hw, cw, _unused = baseline.data[v.index].vector
+            current = {g.group: g.weight for g in v.groups}
+            if max(abs(current.get(hand.index, 0.0) - hw),
+                   abs(current.get(clavicle.index, 0.0) - cw)) <= 1e-7:
+                continue
+            for group, weight in ((hand, hw), (clavicle, cw)):
+                if weight > 0.0:
+                    group.add([v.index], weight, 'REPLACE')
+                else:
+                    group.remove([v.index])
+            count += 1
+        sides[side] = {'restored_vertices': count}
+        changed += count
+    mesh[key] = version
+    details = {'changed': changed, 'version': version, 'sides': sides,
+               'animation_compensation': False,
+               'policy': 'kk_source_arm_weights_no_animation_compensation'}
+    mesh['mowas2_kk_animated_shoulder_details'] = json.dumps(details, sort_keys=True)
+    if changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[shoulder-kk] source arm weights retained:', details)
+    return details
+
+
+def goh_reweight_standard_mmd_narrow_shoulder(mesh, src, tgt,
+                                            mirrored=False, force=False):
+    """Pair source shoulder bones and keep KK source arm weights."""
+    paired = _snapshot_standard_mmd_narrow_shoulder_weights(
+        mesh, src, tgt, mirrored=mirrored, force=force)
+    if mesh is None or str(mesh.get('mowas2_source_mode', '')) != 'kk':
+        return paired
+    kk = goh_preserve_kk_animated_shoulder(mesh, tgt, force=force)
+    return {'changed': paired.get('changed', 0) + kk.get('changed', 0),
+            'pairing': paired, 'kk_shoulder': kk}
+
+
+def goh_fit_narrow_shoulder_pivot_weights(mesh, tgt, force=False):
+    """WITHDRAWN. Least-squares clavicle/hand1 split for the frozen joint.
+
+    弃用原因（2026-09-18 实测否证）：本函数的前提是"hand1 枢轴落在肩盖壳外，
+    所以要把权重拟合到冻结关节"。该前提来自一次被躯干顶点污染的质心测量。
+    改用 BVH 射线包含性测试后结论相反：
+
+        vanilla hand1 rest  左 signed_normal -0.098 (壳内, 距面 0.098)
+                            右 signed_normal +0.087 (基本在面上)
+        frozen joint        左 signed_normal +0.218 (壳外, 距面 0.514)
+                            右 signed_normal +0.016
+
+    真正在壳外的是**冻结关节**，不是 vanilla 枢轴。把蒙皮拟合到一个壳外的
+    目标枢轴，等于让肩盖绕一个体外点转 —— 用户实测"上臂肩周直接炸了、像被
+    砍了一截"。RMS 相对"理想刚性绕冻结关节"确实下降，但那个理想本身就是错的
+    参照系，所以指标改善是假的。
+
+    保留函数体仅供诊断（force=True）。生产路径不再调用。
+    """
+    if not force:
+        return {'changed': 0,
+                'reason': 'withdrawn; frozen joint is outside the cap shell'}
+    version = MOWAS2_NARROW_PIVOT_FIT_VERSION
+    marker = 'mowas2_narrow_pivot_fit_version'
+    if mesh is None or mesh.type != 'MESH':
+        return {'changed': 0, 'reason': 'missing mesh'}
+    if tgt is None or tgt.type != 'ARMATURE':
+        return {'changed': 0, 'reason': 'missing target'}
+    if not force and int(mesh.get(marker, 0)) >= version:
+        return {'changed': 0, 'reason': 'already applied'}
+    if not bool(mesh.get('gem2_narrow_shoulder_mesh')):
+        return {'changed': 0, 'reason': 'not plan-C narrow shoulder'}
+    required = ('clavicle_left', 'clavicle_right', 'hand1l', 'hand1r',
+                'hand2l', 'hand2r')
+    groups = {group.name: group for group in mesh.vertex_groups}
+    if (not all(name in tgt.data.bones for name in required)
+            or not all(name in groups for name in required)):
+        return {'changed': 0, 'reason': 'missing target bones/groups'}
+
+    deltas = {'l': float(mesh.get('mowas2_narrow_translate_l', 0.0) or 0.0),
+              'r': float(mesh.get('mowas2_narrow_translate_r', 0.0) or 0.0)}
+    if max(abs(deltas['l']), abs(deltas['r'])) <= 1e-6:
+        mesh[marker] = version
+        return {'changed': 0, 'reason': 'no stored narrow translate'}
+
+    def rest_world(name):
+        return tgt.matrix_world @ tgt.data.bones[name].head_local
+
+    mesh_world = mesh.matrix_world.copy()
+    details = {'version': version, 'sides': {}}
+    changed = 0
+    for side in ('l', 'r'):
+        delta = deltas[side]
+        if abs(delta) <= 1e-6:
+            continue
+        clav_n = 'clavicle_' + ('left' if side == 'l' else 'right')
+        hand1_n = 'hand1' + side
+        hand2_n = 'hand2' + side
+        clav_group = groups[clav_n]
+        hand1_group = groups[hand1_n]
+        hand2_group = groups[hand2_n]
+
+        hand1 = rest_world(hand1_n)
+        # Where the shoulder joint actually sits in the frozen mesh.
+        joint = hand1 + Vector((0.0, delta, 0.0))
+        elbow = rest_world(hand2_n)
+        arm_vec = elbow - joint
+        arm_len = arm_vec.length
+        if arm_len <= 1e-6:
+            details['sides'][side] = {'reason': 'zero upper-arm axis'}
+            continue
+        arm_dir = arm_vec / arm_len
+
+        rotations = []
+        for kind, degrees, weight in NARROW_PIVOT_FIT_BASIS:
+            if kind == 'abduct':
+                axis = Vector((1.0, 0.0, 0.0))
+            elif kind == 'twist':
+                axis = Vector((0.0, 0.0, 1.0))
+            else:
+                axis = Vector((0.0, 1.0, 0.0))
+            rotations.append(
+                (Matrix.Rotation(math.radians(degrees), 4, axis), weight))
+
+        side_changed = 0
+        shares = []
+        for vertex in mesh.data.vertices:
+            weights = {item.group: float(item.weight)
+                       for item in vertex.groups}
+            clav_w = weights.get(clav_group.index, 0.0)
+            hand1_w = weights.get(hand1_group.index, 0.0)
+            pair = clav_w + hand1_w
+            if pair <= 1e-6:
+                continue
+            # Never fight the elbow: the forearm is not part of the cap.
+            if weights.get(hand2_group.index, 0.0) >= 0.45:
+                continue
+            world = mesh_world @ vertex.co
+            offset = world - joint
+            along = offset.dot(arm_dir)
+            u = along / arm_len
+            if u < -0.70 or u > 0.55:
+                continue
+            if (offset - arm_dir * along).length > 3.0:
+                continue
+
+            numerator = 0.0
+            denominator = 0.0
+            for rotation, weight in rotations:
+                moved = (rotation @ (world - hand1) + hand1) - world
+                ideal = (rotation @ (world - joint) + joint) - world
+                numerator += weight * moved.dot(ideal)
+                denominator += weight * moved.dot(moved)
+            if denominator <= 1e-12:
+                continue
+            share = max(0.05, min(1.0, numerator / denominator))
+            new_hand1 = pair * share
+            new_clav = pair - new_hand1
+            if (abs(new_hand1 - hand1_w) <= 1e-6
+                    and abs(new_clav - clav_w) <= 1e-6):
+                continue
+            hand1_group.add([vertex.index], new_hand1, 'REPLACE')
+            clav_group.add([vertex.index], new_clav, 'REPLACE')
+            shares.append(share)
+            side_changed += 1
+            changed += 1
+
+        shares.sort()
+        count = len(shares)
+        details['sides'][side] = {
+            'vertices': side_changed,
+            'narrow_delta': round(delta, 6),
+            'share_median': (round(shares[count // 2], 4)
+                             if count else None),
+            'share_p10': (round(shares[int(count * 0.10)], 4)
+                          if count else None),
+            'share_p90': (round(shares[int(count * 0.90)], 4)
+                          if count else None),
+        }
+        print('[shoulder-pivot] %s: %d verts | share p10/med/p90 %s' % (
+            side, side_changed,
+            details['sides'][side].get('share_median')))
+
+    mesh[marker] = version
+    mesh['mowas2_narrow_pivot_fit_details'] = json.dumps(
+        details, sort_keys=True)
+    if changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[shoulder-pivot] least-squares clavicle/hand1 fit: %d vertices'
+          % changed)
+    return {'changed': changed, 'details': details}
+
+
+def goh_peel_arm_weights_from_chest(mesh, force=False):
+    """Move arm/clavicle weights off torso-dominant verts onto body.
+
+    Alignment remaps skipped these verts; bind can still leave hand1 on
+    the chest so posing the arm drags the ribcage.
+    """
+    version = CHEST_ARM_PEEL_VERSION
+    if mesh is None or mesh.type != 'MESH':
+        return {'changed': 0, 'skipped': 'missing mesh'}
+    if (not force
+            and int(mesh.get('mowas2_chest_arm_peel_version', 0)) >= version):
+        return {'changed': 0, 'skipped': 'already applied'}
+    groups = {group.name: group for group in mesh.vertex_groups}
+    if 'body' not in groups:
+        return {'changed': 0, 'skipped': 'no body group'}
+    arm_names = [name for name in groups
+                 if name.startswith(('hand1', 'hand2', 'clavicle'))]
+    if not arm_names:
+        return {'changed': 0, 'skipped': 'no arm groups'}
+    changed = 0
+    for vertex in mesh.data.vertices:
+        body_w = _group_weight_by_name(vertex, groups, 'body')
+        body_w += _group_weight_by_name(vertex, groups, 'ik_updown')
+        body_w += _group_weight_by_name(vertex, groups, 'ik_leftright')
+        arm_w = 0.0
+        parts = []
+        for name in arm_names:
+            weight = _group_weight_by_name(vertex, groups, name)
+            if weight > 1e-6:
+                parts.append((name, weight))
+                arm_w += weight
+        if body_w < 0.32 or arm_w < 0.12 or body_w < arm_w:
+            continue
+        steal = arm_w * min(1.0, 0.35 + 0.65 * (body_w / max(body_w + arm_w, 1e-6)))
+        if steal <= 1e-4:
+            continue
+        scale = max(0.0, 1.0 - steal / arm_w)
+        for name, weight in parts:
+            groups[name].add([vertex.index], weight * scale, 'REPLACE')
+        groups['body'].add([vertex.index], body_w + steal, 'REPLACE')
+        changed += 1
+    mesh['mowas2_chest_arm_peel_version'] = version
+    mesh['mowas2_chest_arm_peel_count'] = int(changed)
+    if changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[chest-arm] peeled arm weights off torso verts:', changed)
+    return {'changed': changed}
+
+
+def goh_blend_elbow_joint_weights(mesh, tgt, mirrored=False, force=False):
+    """Soften the hand1/hand2 switch at the elbow (weights only, no verts).
+
+    Bones can sit on GOH rest while the crease still pinches: MMD Arm/Elbow
+    map 1:1 onto hand1/hand2, so the joint is often a hard 100/0 cliff.
+    Redistribute only existing hand1+hand2 mass along the mesh arm axis.
+    """
+    version = ELBOW_WEIGHT_BLEND_VERSION
+    if mesh is None or tgt is None or mesh.type != 'MESH':
+        return {'changed': 0, 'skipped': 'missing mesh/target'}
+    if (not force
+            and int(mesh.get('mowas2_elbow_weight_blend_version', 0))
+            >= version):
+        return {'changed': 0, 'skipped': 'already applied'}
+    required = ('hand1l', 'hand1r', 'hand2l', 'hand2r')
+    groups = {group.name: group for group in mesh.vertex_groups}
+    if (not all(name in tgt.data.bones for name in required)
+            or not all(name in groups for name in required)):
+        return {'changed': 0, 'skipped': 'missing hand1/hand2'}
+
+    mesh_world = mesh.matrix_world
+    details = {}
+    changed = 0
+    for side in ('l', 'r'):
+        h1_n = 'hand1' + side
+        h2_n = 'hand2' + side
+        h1 = tgt.matrix_world @ tgt.data.bones[h1_n].head_local
+        h2 = tgt.matrix_world @ tgt.data.bones[h2_n].head_local
+        axis = h2 - h1
+        length = axis.length
+        if length < 1e-6:
+            continue
+        axis.normalize()
+        side_changed = 0
+        for vertex in mesh.data.vertices:
+            if _vertex_chest_blocked(vertex, groups):
+                continue
+            palm = (_group_weight_by_name(vertex, groups, 'palm1' + side)
+                    + _group_weight_by_name(vertex, groups, 'palm2' + side)
+                    + _group_weight_by_name(vertex, groups, 'palm3' + side))
+            if palm >= 0.25:
+                continue
+            w1 = _group_weight_by_name(vertex, groups, h1_n)
+            w2 = _group_weight_by_name(vertex, groups, h2_n)
+            pair = w1 + w2
+            if pair < 0.25:
+                continue
+            t = float((mesh_world @ vertex.co - h1).dot(axis) / length)
+            if t < 0.45 or t > 1.25:
+                continue
+            # Smooth 0→1 across a wide band around the GOH elbow (t=1).
+            target_share = _smoothstep01((t - 0.62) / 0.50)
+            current_share = w2 / pair
+            # Stronger near the cliff (t≈1), weaker on the shaft.
+            strength = 0.40 + 0.45 * math.exp(-((t - 1.0) / 0.22) ** 2)
+            new_share = current_share + (target_share - current_share) * strength
+            new_share = max(0.0, min(1.0, new_share))
+            new2 = pair * new_share
+            new1 = pair - new2
+            if abs(new1 - w1) <= 1e-4 and abs(new2 - w2) <= 1e-4:
+                continue
+            groups[h1_n].add([vertex.index], new1, 'REPLACE')
+            groups[h2_n].add([vertex.index], new2, 'REPLACE')
+            side_changed += 1
+            changed += 1
+        details[side] = side_changed
+    mesh['mowas2_elbow_weight_blend_version'] = version
+    mesh['mowas2_elbow_weight_blend_details'] = json.dumps(details)
+    if changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[elbow-w] hand1/hand2 crease blend: %d | %s' % (changed, details))
+    return {'changed': changed, 'details': details}
+
+
+def _mesh_vertex_neighbours(mesh):
+    """vertex index -> list of adjacent vertex indices (mesh edges)."""
+    count = len(mesh.data.vertices)
+    neighbours = [[] for _ in range(count)]
+    for edge in mesh.data.edges:
+        a = edge.vertices[0]
+        b = edge.vertices[1]
+        if a < count and b < count:
+            neighbours[a].append(b)
+            neighbours[b].append(a)
+    return neighbours
+
+
+def _geodesic_distances(mesh, seeds):
+    """Multi-source Dijkstra over mesh edges. Returns {vertex_index: distance}.
+
+    Used to separate "on the arm" from "behind the arm": on a thick deltoid the
+    shoulder blade can be closer to the arm axis in a straight line than a
+    bulging deltoid vertex is, so Euclidean radius misclassifies both.
+    """
+    import heapq
+    neighbours = _mesh_vertex_neighbours(mesh)
+    coords = mesh.data.vertices
+    dist = {}
+    heap = []
+    for seed in seeds:
+        if seed in dist:
+            continue
+        dist[seed] = 0.0
+        heap.append((0.0, seed))
+    heapq.heapify(heap)
+    while heap:
+        d, vertex = heapq.heappop(heap)
+        if d > dist.get(vertex, 1e30) + 1e-12:
+            continue
+        origin = coords[vertex].co
+        for nb in neighbours[vertex]:
+            step = d + (coords[nb].co - origin).length
+            if step < dist.get(nb, 1e30) - 1e-12:
+                dist[nb] = step
+                heapq.heappush(heap, (step, nb))
+    return dist
+
+
+def goh_protect_shoulder_blade_weights(mesh, tgt, mirrored=False, force=False):
+    """Move arm weight that sits on the shoulder blade back to the clavicle.
+
+    A KK shoulder blade is skinned almost entirely by ``cf_d_shoulder_*`` and
+    ``cf_s_shoulder0*``, which map to ``clavicle_left`` / ``clavicle_right``.
+    The plan-C cap dump (and the KK weight spread in general) leaves a lot of
+    ``hand1`` on that shell, so swinging the arm drags the blade, the
+    shoulder and the upper back with it.
+
+    Two independent tests decide whether a vertex is guarded:
+
+    * medial -- ``s`` is the lateral offset normalised so the shoulder joint is
+      1.0; below SHOULDER_BLADE_GUARD_MEDIAL the vertex is on the torso.
+    * geodesic -- distance measured *along the surface* from the true
+      upper-arm shell (vertices that are already ~pure hand1 out on the arm),
+      in upper-arm lengths. A thick deltoid is far from the blade even when it
+      is laterally inboard of it.
+
+    Guarded weight goes to the clavicle, or to ik_updown / body for vertices
+    that are already deep on the chest near the spine. A small hand1 residue
+    is kept so the shoulder line still breathes. No vertex moves.
+    """
+    version = SHOULDER_BLADE_GUARD_VERSION
+    marker = 'mowas2_shoulder_blade_guard_version'
+    signature_key = 'mowas2_shoulder_blade_guard_signature'
+    operation_scene = _scene_for_objects(mesh, tgt)
+    signature = _shoulder_pass_signature('blade_guard', operation_scene)
+    if mesh is None or tgt is None or mesh.type != 'MESH':
+        return {'changed': 0, 'skipped': 'missing mesh/target'}
+    state = _shoulder_pass_state(mesh, marker, signature_key, version,
+                                 signature, force=force)
+    if state:
+        return {'changed': 0, 'skipped': state}
+    if tgt.type != 'ARMATURE':
+        return {'changed': 0, 'skipped': 'missing target armature'}
+    required = ('hand1l', 'hand1r', 'hand2l', 'hand2r',
+                'clavicle_left', 'clavicle_right')
+    if not all(name in tgt.data.bones for name in required):
+        return {'changed': 0, 'skipped': 'missing shoulder bones'}
+    groups = {group.name: group for group in mesh.vertex_groups}
+    if not all(name in groups for name in required):
+        return {'changed': 0, 'skipped': 'missing shoulder groups'}
+
+    mesh_world = mesh.matrix_world
+    world = [mesh_world @ v.co for v in mesh.data.vertices]
+    hand1l = tgt.matrix_world @ tgt.data.bones['hand1l'].head_local
+    hand1r = tgt.matrix_world @ tgt.data.bones['hand1r'].head_local
+    lateral = hand1l - hand1r
+    if lateral.length <= 1e-7:
+        return {'changed': 0, 'skipped': 'zero lateral axis'}
+    lateral = lateral.normalized()
+    mid = (hand1l + hand1r) * 0.5
+    half = max(1e-6, (hand1l - mid).dot(lateral))
+    details = {}
+    _deep_medial = _goh_blade_guard_deep_medial(operation_scene)
+    changed = 0
+    for side in ('l', 'r'):
+        hand1 = 'hand1' + side
+        hand2 = 'hand2' + side
+        clavicle = 'clavicle_' + ('left' if side == 'l' else 'right')
+        shoulder = hand1l if side == 'l' else hand1r
+        elbow = tgt.matrix_world @ tgt.data.bones[hand2].head_local
+        arm_len = (elbow - shoulder).length
+        if arm_len <= 1e-6:
+            details[side] = {'reason': 'zero upper arm'}
+            continue
+        arm_axis = (elbow - shoulder) / arm_len
+        h1_id = groups[hand1].index
+        h2_id = groups[hand2].index
+        seeds = []
+        for index, point in enumerate(world):
+            weight = 0.0
+            for assignment in mesh.data.vertices[index].groups:
+                if assignment.group == h1_id:
+                    weight = float(assignment.weight)
+                    break
+            if weight < 0.75:
+                continue
+            if abs((point - mid).dot(lateral)) / half >= 1.05:
+                seeds.append(index)
+        if len(seeds) < 16:
+            details[side] = {'reason': 'no upper-arm seeds', 'seeds': len(seeds)}
+            continue
+        geo = _geodesic_distances(mesh, seeds)
+        deep = 'ik_updown' if 'ik_updown' in groups else None
+        if deep is None:
+            deep = 'body' if 'body' in groups else clavicle
+        side_changed = 0
+        moved = 0.0
+        candidates = 0
+        unreachable = 0
+        geo_samples = []
+        for index, point in enumerate(world):
+            row = {}
+            for assignment in mesh.data.vertices[index].groups:
+                row[assignment.group] = float(assignment.weight)
+            w1 = row.get(h1_id, 0.0)
+            w2 = row.get(h2_id, 0.0)
+            if w1 <= 1e-4 and w2 <= 1e-4:
+                continue
+            s = abs((point - mid).dot(lateral)) / half
+            # Full clear inboard of the deltoid, fading to zero as the vertex
+            # approaches the arm shell. 1 at s <= CLEAR, 0 at s >= MEDIAL.
+            guard = 1.0 - _smoothstep01(
+                (s - SHOULDER_BLADE_GUARD_CLEAR)
+                / SHOULDER_BLADE_GUARD_FADE)
+            if guard <= 1e-4:
+                continue
+            candidates += 1
+            distance = geo.get(index)
+            if distance is None:
+                unreachable += 1
+            else:
+                geo_samples.append(distance / arm_len)
+            amount = guard
+            if amount <= 1e-4:
+                continue
+            take1 = max(0.0, w1 - SHOULDER_BLADE_GUARD_KEEP) * amount
+            take2 = w2 * amount
+            if take1 <= 1e-5 and take2 <= 1e-5:
+                continue
+            target = deep if s < _deep_medial else clavicle
+            target_id = groups[target].index
+            groups[hand1].add([index], max(0.0, w1 - take1), 'REPLACE')
+            groups[hand2].add([index], max(0.0, w2 - take2), 'REPLACE')
+            groups[target].add(
+                [index], row.get(target_id, 0.0) + take1 + take2, 'REPLACE')
+            moved += take1 + take2
+            side_changed += 1
+            changed += 1
+        geo_samples.sort()
+        summary = {}
+        if geo_samples:
+            summary = {
+                'geo_p10': round(geo_samples[len(geo_samples) // 10], 4),
+                'geo_p50': round(geo_samples[len(geo_samples) // 2], 4),
+                'geo_p90': round(geo_samples[len(geo_samples) * 9 // 10], 4),
+            }
+        details[side] = {'vertices': side_changed,
+                         'weight_moved': round(float(moved), 4),
+                         'seeds': len(seeds),
+                         'candidates': candidates,
+                         'unreachable': unreachable,
+                         'arm_len': round(float(arm_len), 4)}
+        details[side].update(summary)
+    mesh[marker] = version
+    mesh[signature_key] = signature
+    mesh['mowas2_shoulder_blade_guard_details'] = json.dumps(
+        details, sort_keys=True)
+    if changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[blade-guard] arm weight off the shoulder blade: %d | %s'
+          % (changed, details))
+    return {'changed': changed, 'details': details}
+
+
+def goh_smooth_shoulder_girdle_weights(mesh, tgt, mirrored=False, force=False):
+    """Smooth clavicle/hand1/hand2/ik_updown across the deltoid shell.
+
+    A hard boundary between the clavicle-dominated shoulder cap and the
+    hand1-dominated shaft reads in game as several short rigid segments
+    instead of one rounded deltoid — the "multi-joint shoulder" that shows up
+    on models with a large shoulder build, and on narrow-shoulder outputs
+    where the cap has been moved inward by hand.  Laplacian-smooth only those
+    four groups inside the girdle:
+
+    * the region fades in and out along the arm axis, so the outside of the
+      region is untouched and the field stays continuous;
+    * each vertex keeps its total mass on these bones, so nothing starts
+      following a different bone;
+    * no vertex moves, so the frozen geometry is untouched.
+    """
+    version = SHOULDER_GIRDLE_SMOOTH_VERSION
+    marker = 'mowas2_shoulder_girdle_smooth_version'
+    signature_key = 'mowas2_shoulder_girdle_smooth_signature'
+    operation_scene = _scene_for_objects(mesh, tgt)
+    signature = _shoulder_pass_signature('girdle_smooth', operation_scene)
+    if mesh is None or tgt is None or mesh.type != 'MESH':
+        return {'changed': 0, 'skipped': 'missing mesh/target'}
+    state = _shoulder_pass_state(mesh, marker, signature_key, version,
+                                 signature, force=force)
+    if state:
+        return {'changed': 0, 'skipped': state}
+    if tgt.type != 'ARMATURE':
+        return {'changed': 0, 'skipped': 'missing target armature'}
+    groups = {group.name: group for group in mesh.vertex_groups}
+    required = ('clavicle_left', 'clavicle_right', 'hand1l', 'hand1r',
+                'hand2l', 'hand2r')
+    if not all(name in tgt.data.bones for name in required):
+        return {'changed': 0, 'skipped': 'missing shoulder bones'}
+    if not mesh.vertex_groups:
+        return {'changed': 0, 'skipped': 'no vertex groups'}
+    mesh_world = mesh.matrix_world
+    world = [mesh_world @ v.co for v in mesh.data.vertices]
+    neighbours = _mesh_vertex_neighbours(mesh)
+    _band = _goh_girdle_smooth_band(operation_scene)
+    details = {}
+    total_changed = 0
+    for side in ('l', 'r'):
+        clavicle = 'clavicle_' + ('left' if side == 'l' else 'right')
+        hand1 = 'hand1' + side
+        hand2 = 'hand2' + side
+        # Smooth the full deltoid triad (clavicle/hand1/hand2) so the
+        # shoulder-cap -> deltoid -> upper-arm seam reads as one rounded
+        # shoulder instead of two hard ledges where the weights interweave.
+        # ik_updown/body stay out of the set on purpose: folding the chest bone
+        # in would spread hand1 back onto the blade (the blade guard artefact).
+        names = [clavicle, hand1, hand2]
+        if not all(name in groups for name in names):
+            details[side] = {'reason': 'missing girdle groups'}
+            continue
+        ids = [groups[name].index for name in names]
+        clavicle_id = ids[0]
+        hand1_id = ids[1]
+        hand2_id = ids[2]
+
+        def weight_of(vertex_index, group_id):
+            for assignment in mesh.data.vertices[vertex_index].groups:
+                if assignment.group == group_id:
+                    return float(assignment.weight)
+            return 0.0
+        shoulder = tgt.matrix_world @ tgt.data.bones[hand1].head_local
+        elbow = tgt.matrix_world @ tgt.data.bones[hand2].head_local
+        axis = elbow - shoulder
+        seg = axis.length
+        if seg <= 1e-6:
+            details[side] = {'reason': 'zero upper arm'}
+            continue
+        axis = axis / seg
+        radial_limit = max(1.5, min(3.2, seg * 0.75))
+        # Never smooth inboard of the shoulder joint.  Diffusion is two-way:
+        # an inboard vertex that mixes clavicle and hand1 is the shoulder
+        # blade, and smoothing there spreads hand1 back onto it -- undoing
+        # exactly what goh_protect_shoulder_blade_weights just removed.
+        ref_l = tgt.matrix_world @ tgt.data.bones['hand1l'].head_local
+        ref_r = tgt.matrix_world @ tgt.data.bones['hand1r'].head_local
+        lateral_axis = ref_l - ref_r
+        if lateral_axis.length > 1e-7:
+            lateral_axis = lateral_axis.normalized()
+        else:
+            lateral_axis = Vector((1.0, 0.0, 0.0))
+        torso_centre = (ref_l + ref_r) * 0.5
+        half_span = max(1e-6, (ref_l - torso_centre).dot(lateral_axis))
+        region = []
+        strength = {}
+        for vi, point in enumerate(world):
+            medial = abs((point - torso_centre).dot(lateral_axis)) / half_span
+            # Hard floor at the torso: never smooth inboard of the shoulder
+            # joint (that is blade-guard territory).  But taper the smoothing
+            # *into* the floor with a soft falloff so the Laplacian meets no
+            # hard edge to step against -- a hard region cut reads in game as a
+            # crease, i.e. rougher than no girdle at all.
+            if medial < 0.80:
+                continue
+            medial_fall = _smoothstep01((medial - 0.80) / 0.18)
+            offset = point - shoulder
+            u = float(offset.dot(axis) / seg)
+            if u < -0.30 or u > 0.60:
+                continue
+            radial = (offset - axis * offset.dot(axis)).length
+            if radial > radial_limit * 1.05:
+                continue
+            radial_fall = 1.0 - _smoothstep01(
+                (radial - (radial_limit - 0.45)) / 0.45)
+            fade = (_smoothstep01((u + 0.30) / 0.20)
+                    * (1.0 - _smoothstep01((u - 0.35) / 0.25)))
+            # Taper to zero at the medial and radial region edges so the seam
+            # smoothing blends continuously instead of stepping.
+            fade *= medial_fall * radial_fall
+            if fade <= 1e-3:
+                continue
+            # Smooth the full triad, preserving the total mass on these three
+            # bones per vertex so nothing starts following a different bone.
+            tri = (weight_of(vi, clavicle_id)
+                   + weight_of(vi, hand1_id)
+                   + weight_of(vi, hand2_id))
+            if tri <= 1e-6:
+                continue
+            # Seam-only: strongest where no single bone owns the vertex -- that
+            # covers BOTH the clavicle/hand1 cap seam and the hand1/hand2
+            # deltoid->shaft seam -- and zero once one bone clearly owns the
+            # vertex (pure cap or pure shaft), so the field stays continuous.
+            mx = max(weight_of(vi, clavicle_id),
+                     weight_of(vi, hand1_id),
+                     weight_of(vi, hand2_id)) / tri
+            seam = 1.0 - _smoothstep01(
+                (mx - (1.0 - _band)) / 0.22)
+            fade *= seam
+            if fade <= 1e-3:
+                continue
+            region.append(vi)
+            strength[vi] = fade
+        if len(region) < 24:
+            details[side] = {'reason': 'shoulder region too small',
+                             'vertices': len(region)}
+            continue
+        in_region = set(region)
+        current = {}
+        for vi in region:
+            row = {}
+            for assignment in mesh.data.vertices[vi].groups:
+                row[assignment.group] = float(assignment.weight)
+            current[vi] = {gid: row.get(gid, 0.0) for gid in ids}
+        for _pass in range(SHOULDER_GIRDLE_SMOOTH_PASSES):
+            updated = {}
+            for vi in region:
+                row = current[vi]
+                total_old = sum(row.values())
+                blended = {}
+                for gid in ids:
+                    acc = row[gid]
+                    count = 1
+                    for nb in neighbours[vi]:
+                        if nb in in_region:
+                            acc += current[nb][gid]
+                            count += 1
+                    blended[gid] = acc / count
+                total_new = sum(blended.values())
+                if total_new <= 1e-9 or total_old <= 1e-9:
+                    updated[vi] = row
+                    continue
+                scale = total_old / total_new
+                fade = strength[vi]
+                updated[vi] = {
+                    gid: row[gid] + (blended[gid] * scale - row[gid]) * fade
+                    for gid in ids}
+            current = updated
+        changed = 0
+        for vi in region:
+            row = current[vi]
+            before = {}
+            for assignment in mesh.data.vertices[vi].groups:
+                before[assignment.group] = float(assignment.weight)
+            moved = False
+            for gid in ids:
+                if abs(before.get(gid, 0.0) - row[gid]) > 1e-6:
+                    moved = True
+                    break
+            if not moved:
+                continue
+            for name, gid in zip(names, ids):
+                groups[name].add([vi], max(0.0, float(row[gid])), 'REPLACE')
+            changed += 1
+        details[side] = {'vertices': len(region), 'changed': changed}
+        total_changed += changed
+    mesh[marker] = version
+    mesh[signature_key] = signature
+    mesh['mowas2_shoulder_girdle_smooth_details'] = json.dumps(
+        details, sort_keys=True)
+    if total_changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[shoulder-girdle] clavicle/hand1/hand2/ik_updown smoothed: %d | %s'
+          % (total_changed, details))
+    return {'changed': total_changed, 'details': details}
+
+
+def goh_tuck_shoulder_tip_inward_down(mesh, tgt, mirrored=False, force=False):
+    """Pull the shoulder tip (deltoid apex) inward and slightly down.
+
+    The deltoid apex is currently dominated by clavicle, whose rest position is
+    the lateral/high acromion.  Shifting a tunable fraction of that clavicle
+    weight onto hand1 (the upper arm, inferior-medial to the acromion) nudges
+    the tip inward and down while it still follows the arm -- unlike pushing it
+    to ik_updown/body, which would freeze the tip to the chest.  Mass on
+    {clavicle, hand1, hand2} is preserved per vertex, so no bone is introduced
+    and no vertex moves.  A clavicle residue is kept so the shoulder line still
+    reads.
+    """
+    version = SHOULDER_TIP_TUCK_VERSION
+    marker = 'mowas2_shoulder_tip_tuck_version'
+    signature_key = 'mowas2_shoulder_tip_tuck_signature'
+    operation_scene = _scene_for_objects(mesh, tgt)
+    signature = _shoulder_pass_signature('tip_tuck', operation_scene)
+    if mesh is None or tgt is None or mesh.type != 'MESH':
+        return {'changed': 0, 'skipped': 'missing mesh/target'}
+    state = _shoulder_pass_state(mesh, marker, signature_key, version,
+                                 signature, force=force)
+    if state:
+        return {'changed': 0, 'skipped': state}
+    if tgt.type != 'ARMATURE':
+        return {'changed': 0, 'skipped': 'missing target armature'}
+    groups = {group.name: group for group in mesh.vertex_groups}
+    required = ('clavicle_left', 'clavicle_right', 'hand1l', 'hand1r',
+                'hand2l', 'hand2r')
+    if not all(name in tgt.data.bones for name in required):
+        return {'changed': 0, 'skipped': 'missing shoulder bones'}
+    if not all(name in groups for name in required):
+        return {'changed': 0, 'skipped': 'missing shoulder groups'}
+
+    mesh_world = mesh.matrix_world
+    world = [mesh_world @ v.co for v in mesh.data.vertices]
+    details = {}
+    total_changed = 0
+    _tip_amt = _goh_tip_tuck_amount(operation_scene)
+    _tip_keep = _goh_tip_tuck_keep(operation_scene)
+    _tip_h2 = _goh_tip_tuck_h2_share(operation_scene)
+    lateral = Vector((1.0, 0.0, 0.0))
+    ref_l = tgt.matrix_world @ tgt.data.bones['hand1l'].head_local
+    ref_r = tgt.matrix_world @ tgt.data.bones['hand1r'].head_local
+    _lat = ref_l - ref_r
+    if _lat.length > 1e-7:
+        lateral = _lat.normalized()
+    torso_centre = (ref_l + ref_r) * 0.5
+    half_span = max(1e-6, (ref_l - torso_centre).dot(lateral))
+    for side in ('l', 'r'):
+        clavicle = 'clavicle_' + ('left' if side == 'l' else 'right')
+        hand1 = 'hand1' + side
+        hand2 = 'hand2' + side
+        clav_id = groups[clavicle].index
+        h1_id = groups[hand1].index
+        h2_id = groups[hand2].index
+        shoulder = tgt.matrix_world @ tgt.data.bones[hand1].head_local
+        elbow = tgt.matrix_world @ tgt.data.bones[hand2].head_local
+        axis = elbow - shoulder
+        seg = axis.length
+        if seg <= 1e-6:
+            details[side] = {'reason': 'zero upper arm'}
+            continue
+        axis = axis / seg
+        side_changed = 0
+        moved = 0.0
+        for vi, point in enumerate(world):
+            medial = abs((point - torso_centre).dot(lateral)) / half_span
+            if (medial < SHOULDER_TIP_TUCK_MEDIAL_LO
+                    or medial > SHOULDER_TIP_TUCK_MEDIAL_HI):
+                continue
+            offset = point - shoulder
+            u = float(offset.dot(axis) / seg)
+            if u < SHOULDER_TIP_TUCK_U_LO or u > SHOULDER_TIP_TUCK_U_HI:
+                continue
+            radial = (offset - axis * offset.dot(axis)).length
+            if radial > SHOULDER_TIP_TUCK_RADIAL:
+                continue
+            # Continuous falloff at the region edges so the tuck blends in
+            # instead of stepping.
+            f_med = (_smoothstep01((medial - SHOULDER_TIP_TUCK_MEDIAL_LO) / 0.15)
+                     * (1.0 - _smoothstep01(
+                         (medial - (SHOULDER_TIP_TUCK_MEDIAL_HI - 0.15)) / 0.15)))
+            f_u = (_smoothstep01((u - SHOULDER_TIP_TUCK_U_LO) / 0.15)
+                   * (1.0 - _smoothstep01(
+                       (u - (SHOULDER_TIP_TUCK_U_HI - 0.15)) / 0.15)))
+            f_rad = 1.0 - _smoothstep01(
+                (radial - (SHOULDER_TIP_TUCK_RADIAL - 0.30)) / 0.30)
+            amount = _tip_amt * f_med * f_u * f_rad
+            if amount <= 1e-4:
+                continue
+            cw = hw1 = hw2 = 0.0
+            for a in mesh.data.vertices[vi].groups:
+                if a.group == clav_id:
+                    cw = float(a.weight)
+                elif a.group == h1_id:
+                    hw1 = float(a.weight)
+                elif a.group == h2_id:
+                    hw2 = float(a.weight)
+            if cw <= 1e-4:
+                continue
+            # Move a fraction of clavicle to hand1 (down+in); keep a residue.
+            take = (cw - _tip_keep) * amount
+            if take <= 1e-5:
+                continue
+            to_h2 = take * _tip_h2
+            to_h1 = take - to_h2
+            groups[clavicle].add([vi], max(0.0, cw - take), 'REPLACE')
+            groups[hand1].add([vi], hw1 + to_h1, 'REPLACE')
+            groups[hand2].add([vi], hw2 + to_h2, 'REPLACE')
+            moved += take
+            side_changed += 1
+            total_changed += 1
+        details[side] = {'vertices': side_changed,
+                         'weight_moved': round(float(moved), 4)}
+    mesh[marker] = version
+    mesh[signature_key] = signature
+    mesh['mowas2_shoulder_tip_tuck_details'] = json.dumps(
+        details, sort_keys=True)
+    if total_changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[shoulder-tip-tuck] clavicle -> hand1 at apex: %d | %s'
+          % (total_changed, details))
+    return {'changed': total_changed, 'details': details}
+
+
+def goh_round_shoulder_deltoid_weights(mesh, tgt, mirrored=False, force=False):
+    """Round the outward deltoid silhouette (the "old round shoulder").
+
+    The girdle smooth only relaxes the *seam* where no single bone owns the
+    vertex, so a clavicle-dominant cap or a hand1-dominant shaft keeps its
+    field and can still read flat/boxy in game.  This pass smooths the WHOLE
+    {clavicle, hand1, hand2} cap field with a wide, cap-centred falloff and no
+    seam mask, so the outward contour rounds off.  It runs after the blade
+    guard and the tip tuck, so it rounds whatever those left behind.
+
+    ik_updown/body stay out of the set on purpose (folding the chest in would
+    spread hand1 back onto the blade).  No vertex moves; mass on the three
+    bones is preserved per vertex, so nothing starts following a new bone.
+    Strength 0 disables the pass.
+    """
+    version = SHOULDER_ROUND_VERSION
+    marker = 'mowas2_shoulder_round_version'
+    signature_key = 'mowas2_shoulder_round_signature'
+    operation_scene = _scene_for_objects(mesh, tgt)
+    signature = _shoulder_pass_signature('round', operation_scene)
+    if mesh is None or tgt is None or mesh.type != 'MESH':
+        return {'changed': 0, 'skipped': 'missing mesh/target'}
+    state = _shoulder_pass_state(mesh, marker, signature_key, version,
+                                 signature, force=force)
+    if state:
+        return {'changed': 0, 'skipped': state}
+    if tgt.type != 'ARMATURE':
+        return {'changed': 0, 'skipped': 'missing target armature'}
+    _strength = _goh_shoulder_round_strength(operation_scene)
+    _passes = _goh_shoulder_round_passes(operation_scene)
+    if _strength <= 1e-4 or _passes <= 0:
+        mesh[marker] = version
+        mesh[signature_key] = signature
+        return {'changed': 0, 'skipped': 'rounding off'}
+    groups = {group.name: group for group in mesh.vertex_groups}
+    required = ('clavicle_left', 'clavicle_right', 'hand1l', 'hand1r',
+                'hand2l', 'hand2r')
+    if not all(name in tgt.data.bones for name in required):
+        return {'changed': 0, 'skipped': 'missing shoulder bones'}
+    if not all(name in groups for name in required):
+        return {'changed': 0, 'skipped': 'missing shoulder groups'}
+    mesh_world = mesh.matrix_world
+    world = [mesh_world @ v.co for v in mesh.data.vertices]
+    neighbours = _mesh_vertex_neighbours(mesh)
+    details = {}
+    total_changed = 0
+    for side in ('l', 'r'):
+        clavicle = 'clavicle_' + ('left' if side == 'l' else 'right')
+        hand1 = 'hand1' + side
+        hand2 = 'hand2' + side
+        names = [clavicle, hand1, hand2]
+        ids = [groups[name].index for name in names]
+
+        def weight_of(vertex_index, group_id):
+            for assignment in mesh.data.vertices[vertex_index].groups:
+                if assignment.group == group_id:
+                    return float(assignment.weight)
+            return 0.0
+        shoulder = tgt.matrix_world @ tgt.data.bones[hand1].head_local
+        elbow = tgt.matrix_world @ tgt.data.bones[hand2].head_local
+        axis = elbow - shoulder
+        seg = axis.length
+        if seg <= 1e-6:
+            details[side] = {'reason': 'zero upper arm'}
+            continue
+        axis = axis / seg
+        radial_limit = max(1.5, min(3.2, seg * 0.75))
+        ref_l = tgt.matrix_world @ tgt.data.bones['hand1l'].head_local
+        ref_r = tgt.matrix_world @ tgt.data.bones['hand1r'].head_local
+        lateral_axis = ref_l - ref_r
+        if lateral_axis.length > 1e-7:
+            lateral_axis = lateral_axis.normalized()
+        else:
+            lateral_axis = Vector((1.0, 0.0, 0.0))
+        torso_centre = (ref_l + ref_r) * 0.5
+        half_span = max(1e-6, (ref_l - torso_centre).dot(lateral_axis))
+        region = []
+        strength = {}
+        for vi, point in enumerate(world):
+            medial = abs((point - torso_centre).dot(lateral_axis)) / half_span
+            if medial < 0.78:
+                continue
+            medial_fall = _smoothstep01((medial - 0.78) / 0.20)
+            offset = point - shoulder
+            u = float(offset.dot(axis) / seg)
+            if u < -0.35 or u > 0.65:
+                continue
+            radial = (offset - axis * offset.dot(axis)).length
+            if radial > radial_limit * 1.05:
+                continue
+            radial_fall = 1.0 - _smoothstep01(
+                (radial - (radial_limit - 0.45)) / 0.45)
+            # Wide cap-centred bump: strongest over the deltoid cap / apex,
+            # fading down the shaft -- the outward silhouette reads there, so
+            # that is where rounding matters most.  No seam mask on purpose:
+            # this pass rounds even where one bone already dominates.
+            cap = 1.0 - _smoothstep01((u - (-0.10)) / 0.60)
+            u_lo_fall = _smoothstep01((u + 0.35) / 0.20)
+            fade = cap * u_lo_fall * medial_fall * radial_fall * _strength
+            if fade <= 1e-3:
+                continue
+            tri = (weight_of(vi, ids[0]) + weight_of(vi, ids[1])
+                   + weight_of(vi, ids[2]))
+            if tri <= 1e-6:
+                continue
+            region.append(vi)
+            strength[vi] = fade
+        if len(region) < 24:
+            details[side] = {'reason': 'shoulder region too small',
+                             'vertices': len(region)}
+            continue
+        in_region = set(region)
+        current = {}
+        for vi in region:
+            row = {}
+            for assignment in mesh.data.vertices[vi].groups:
+                row[assignment.group] = float(assignment.weight)
+            current[vi] = {gid: row.get(gid, 0.0) for gid in ids}
+        for _pass in range(_passes):
+            updated = {}
+            for vi in region:
+                row = current[vi]
+                total_old = sum(row.values())
+                blended = {}
+                for gid in ids:
+                    acc = row[gid]
+                    count = 1
+                    for nb in neighbours[vi]:
+                        if nb in in_region:
+                            acc += current[nb][gid]
+                            count += 1
+                    blended[gid] = acc / count
+                total_new = sum(blended.values())
+                if total_new <= 1e-9 or total_old <= 1e-9:
+                    updated[vi] = row
+                    continue
+                scale = total_old / total_new
+                fade = strength[vi]
+                updated[vi] = {
+                    gid: row[gid] + (blended[gid] * scale - row[gid]) * fade
+                    for gid in ids}
+            current = updated
+        changed = 0
+        for vi in region:
+            row = current[vi]
+            before = {}
+            for assignment in mesh.data.vertices[vi].groups:
+                before[assignment.group] = float(assignment.weight)
+            moved = False
+            for gid in ids:
+                if abs(before.get(gid, 0.0) - row[gid]) > 1e-6:
+                    moved = True
+                    break
+            if not moved:
+                continue
+            for name, gid in zip(names, ids):
+                groups[name].add([vi], max(0.0, float(row[gid])), 'REPLACE')
+            changed += 1
+        details[side] = {'vertices': len(region), 'changed': changed}
+        total_changed += changed
+    mesh[marker] = version
+    mesh[signature_key] = signature
+    mesh['mowas2_shoulder_round_details'] = json.dumps(details, sort_keys=True)
+    if total_changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[shoulder-round] deltoid silhouette rounded: %d | %s'
+          % (total_changed, details))
+    return {'changed': total_changed, 'details': details}
+
+
+def goh_brace_elbow_crease_weights(mesh, tgt, mirrored=False, force=False):
+    """Stop the elbow crease band from collapsing when the arm extends.
+
+    A pure hand1/hand2 hinge has no thickness reserve at the joint: once the
+    arm is straightened the triangular band on the bend side loses its width
+    and the elbow reads as a notch.  Keep a minimum of the *other* bone inside
+    a band centred on the GOH elbow, so both bones always hold the crease.
+    The window opens and closes smoothly with the axial parameter, so the
+    shafts are untouched and the band itself stays C1.
+    """
+    version = ELBOW_CREASE_BRACE_VERSION
+    marker = 'mowas2_elbow_crease_brace_version'
+    if mesh is None or tgt is None or mesh.type != 'MESH':
+        return {'changed': 0, 'skipped': 'missing mesh/target'}
+    if not force and int(mesh.get(marker, 0)) >= version:
+        return {'changed': 0, 'skipped': 'already applied'}
+    if tgt.type != 'ARMATURE':
+        return {'changed': 0, 'skipped': 'missing target armature'}
+    required = ('hand1l', 'hand1r', 'hand2l', 'hand2r')
+    groups = {group.name: group for group in mesh.vertex_groups}
+    if not all(name in tgt.data.bones for name in required):
+        return {'changed': 0, 'skipped': 'missing hand1/hand2 bones'}
+    if not groups:
+        return {'changed': 0, 'skipped': 'no vertex groups'}
+    mesh_world = mesh.matrix_world
+    details = {}
+    changed = 0
+    for side in ('l', 'r'):
+        hand1 = 'hand1' + side
+        hand2 = 'hand2' + side
+        if hand1 not in groups or hand2 not in groups:
+            details[side] = {'reason': 'missing hand1/hand2 groups'}
+            continue
+        shoulder = tgt.matrix_world @ tgt.data.bones[hand1].head_local
+        elbow = tgt.matrix_world @ tgt.data.bones[hand2].head_local
+        axis = elbow - shoulder
+        seg = axis.length
+        if seg <= 1e-6:
+            details[side] = {'reason': 'zero upper arm'}
+            continue
+        axis = axis / seg
+        radial_limit = max(1.4, min(2.8, seg * 0.45))
+        side_changed = 0
+        for vertex in mesh.data.vertices:
+            if _vertex_chest_blocked(vertex, groups):
+                continue
+            palm = (_group_weight_by_name(vertex, groups, 'palm1' + side)
+                    + _group_weight_by_name(vertex, groups, 'palm2' + side)
+                    + _group_weight_by_name(vertex, groups, 'palm3' + side))
+            if palm >= 0.25:
+                continue
+            w1 = _group_weight_by_name(vertex, groups, hand1)
+            w2 = _group_weight_by_name(vertex, groups, hand2)
+            pair = w1 + w2
+            if pair < 0.25:
+                continue
+            point = mesh_world @ vertex.co
+            offset = point - shoulder
+            u = float(offset.dot(axis) / seg)
+            if not (0.55 <= u <= 1.35):
+                continue
+            radial = (offset - axis * offset.dot(axis)).length
+            if radial > radial_limit:
+                continue
+            bump = 1.0 - _smoothstep01(
+                abs(u - ELBOW_CREASE_BRACE_CENTER) / ELBOW_CREASE_BRACE_HALF)
+            if bump <= 1e-3:
+                continue
+            floor_share = ELBOW_CREASE_BRACE_MIN * bump
+            share = w2 / pair
+            new_share = max(floor_share, min(1.0 - floor_share, share))
+            if abs(new_share - share) <= 1e-6:
+                continue
+            new2 = pair * new_share
+            new1 = pair - new2
+            groups[hand1].add([vertex.index], new1, 'REPLACE')
+            groups[hand2].add([vertex.index], new2, 'REPLACE')
+            side_changed += 1
+            changed += 1
+        details[side] = side_changed
+    mesh[marker] = version
+    mesh['mowas2_elbow_crease_brace_details'] = json.dumps(details,
+                                                            sort_keys=True)
+    if changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[elbow-brace] crease band share window: %d | %s'
+          % (changed, details))
+    return {'changed': changed, 'details': details}
+
+
+def goh_straighten_upper_arm_geometry(mesh, src, tgt, mirrored=False,
+                                      force=False):
+    """Put a bowed upper-arm axis back on the straight GOH hand1->hand2 line.
+
+    Narrow-shoulder work, crease retargeting and arm-thickness changes can
+    leave the frozen upper arm bent: the cross-section centroids drift off the
+    bone line and the arm reads as curved or as having an extra joint between
+    the shoulder and the elbow.  Each cross-section ring is translated as a
+    whole by its own smoothed deviation, so the cross-section, the surface
+    detail and the modelled crease all survive; only the axis straightens.
+    The correction fades to zero at both joints.
+    """
+    version = UPPER_ARM_STRAIGHTEN_VERSION
+    marker = 'mowas2_upper_arm_straighten_version'
+    if mesh is None or tgt is None or mesh.type != 'MESH':
+        return {'changed': 0, 'skipped': 'missing mesh/target'}
+    if not force and int(mesh.get(marker, 0)) >= version:
+        return {'changed': 0, 'skipped': 'already applied'}
+    if tgt.type != 'ARMATURE':
+        return {'changed': 0, 'skipped': 'missing target armature'}
+    # Reverted 2026-09-19: this pass distorted upper arms on real KK exports
+    # and was not present in the user's pre-regression version. Keep it OFF
+    # until re-tested in isolation (force=True can re-enable for experiments).
+    if not force:
+        return {'changed': 0, 'reason': 'disabled: reverted to pre-regression'}
+    groups = {group.name: group for group in mesh.vertex_groups}
+    mesh_world = mesh.matrix_world.copy()
+    mesh_inv = mesh_world.inverted_safe()
+    world = [mesh_world @ v.co for v in mesh.data.vertices]
+    details = {}
+    changed = 0
+    for source_side in ('L', 'R'):
+        target_side = (('r' if source_side == 'L' else 'l')
+                       if mirrored else source_side.lower())
+        hand1 = 'hand1' + target_side
+        hand2 = 'hand2' + target_side
+        if hand1 not in tgt.data.bones or hand2 not in tgt.data.bones:
+            continue
+        # Runs at [5.36], before bone_casting, so the vertex groups are still
+        # the SOURCE names. See _source_arm_group_names: a real KK rig keeps
+        # upper-arm weight on the ArmTwist1/2/3 chain, not on cf_j_arm / Arm.
+        arm_group_names = list(_source_arm_group_names(source_side, 'upper'))
+        arm_group_names.append(hand1)
+        arm_ids = [groups[name].index for name in arm_group_names
+                   if name in groups]
+        if not arm_ids:
+            details[target_side] = {'reason': 'no upper-arm group'}
+            continue
+        shoulder = tgt.matrix_world @ tgt.data.bones[hand1].head_local
+        elbow = tgt.matrix_world @ tgt.data.bones[hand2].head_local
+        axis = elbow - shoulder
+        seg = axis.length
+        if seg <= 1e-6:
+            details[target_side] = {'reason': 'zero upper arm'}
+            continue
+        axis = axis / seg
+        radial_limit = max(1.2, min(2.8, seg * 0.32))
+        bins = {}
+        for vi, point in enumerate(world):
+            weight = 0.0
+            for assignment in mesh.data.vertices[vi].groups:
+                if assignment.group in arm_ids:
+                    weight += float(assignment.weight)
+            if weight < 0.25:
+                continue
+            offset = point - shoulder
+            u = float(offset.dot(axis) / seg)
+            if u < 0.10 or u > 0.90:
+                continue
+            radial = (offset - axis * offset.dot(axis)).length
+            if radial > radial_limit:
+                continue
+            bins.setdefault(int(u * UPPER_ARM_STRAIGHTEN_BINS), []).append(vi)
+        deviation = {}
+        for key, verts in bins.items():
+            if len(verts) < 8:
+                continue
+            centre = Vector((0.0, 0.0, 0.0))
+            for vi in verts:
+                centre += world[vi]
+            centre /= float(len(verts))
+            u = (key + 0.5) / float(UPPER_ARM_STRAIGHTEN_BINS)
+            on_line = shoulder + axis * (u * seg)
+            drift = centre - on_line
+            drift = drift - axis * drift.dot(axis)
+            deviation[key] = drift
+        if len(deviation) < 4:
+            details[target_side] = {'reason': 'not enough rings',
+                                    'rings': len(deviation)}
+            continue
+        keys = sorted(deviation)
+        smoothed = {}
+        for i, key in enumerate(keys):
+            acc = Vector((0.0, 0.0, 0.0))
+            count = 0
+            for j in (i - 1, i, i + 1):
+                if 0 <= j < len(keys):
+                    acc += deviation[keys[j]]
+                    count += 1
+            smoothed[key] = acc / float(count)
+        peak = max(item.length for item in smoothed.values())
+        if peak < UPPER_ARM_STRAIGHTEN_MIN_BOW:
+            details[target_side] = {'reason': 'axis already straight',
+                                    'peak_bow': round(float(peak), 6)}
+            continue
+        side_changed = 0
+        max_shift = 0.0
+        for key, verts in bins.items():
+            if key not in smoothed:
+                continue
+            u = (key + 0.5) / float(UPPER_ARM_STRAIGHTEN_BINS)
+            fade = (_smoothstep01((u - 0.10) / 0.20)
+                    * (1.0 - _smoothstep01((u - 0.70) / 0.20)))
+            if fade <= 1e-4:
+                continue
+            shift = smoothed[key] * fade
+            if shift.length > UPPER_ARM_STRAIGHTEN_MAX_SHIFT:
+                shift = shift.normalized() * UPPER_ARM_STRAIGHTEN_MAX_SHIFT
+            for vi in verts:
+                new_point = world[vi] - shift
+                mesh.data.vertices[vi].co = mesh_inv @ new_point
+                side_changed += 1
+                changed += 1
+            max_shift = max(max_shift, shift.length)
+        details[target_side] = {
+            'rings': len(deviation),
+            'peak_bow': round(float(peak), 6),
+            'vertices': side_changed,
+            'max_shift': round(float(max_shift), 6),
+        }
+    mesh[marker] = version
+    mesh['mowas2_upper_arm_straighten_details'] = json.dumps(
+        details, sort_keys=True)
+    if changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[upper-arm] axis straightened: %d | %s' % (changed, details))
+    return {'changed': changed, 'details': details}
+
+
+def goh_repair_arm_shoulder_deform_weights(mesh, src, tgt, mirrored=False,
+                                           force=False):
+    """Withdrawn. v1 peeled ik_updown onto the arm and rewrote the shaft mix.
+
+    That pulled the chest with the arm and made the upper-arm bend worse.
+    Production uses goh_reweight_standard_mmd_narrow_shoulder v18 instead.
+    """
+    _ = (mesh, src, tgt, mirrored, force)
+    return {'changed': 0, 'reason': 'withdrawn; chest/arm regression'}
+    version = MOWAS2_ARM_SHOULDER_DEFORM_VERSION
+    marker = 'mowas2_arm_shoulder_deform_version'
+    if mesh is None or mesh.type != 'MESH':
+        return {'changed': 0, 'reason': 'missing mesh'}
+    if not force and int(mesh.get(marker, 0)) >= version:
+        return {'changed': 0, 'reason': 'already applied'}
+    if tgt is None or tgt.type != 'ARMATURE':
+        return {'changed': 0, 'reason': 'missing target'}
+    required = (
+        'clavicle_left', 'clavicle_right', 'hand1l', 'hand1r',
+        'hand2l', 'hand2r', 'palm1l', 'palm1r', 'ik_updown',
+    )
+    groups = {group.name: group for group in mesh.vertex_groups}
+    if (not all(name in tgt.data.bones for name in required)
+            or not all(name in groups for name in required)):
+        return {'changed': 0, 'reason': 'missing target bones/groups'}
+    _ = (src, mirrored)
+
+    def rest_world(name):
+        return tgt.matrix_world @ tgt.data.bones[name].head_local
+
+    def set_weight(name, index, value):
+        groups[name].add([index], max(0.0, float(value)), 'REPLACE')
+
+    torso_mid = (rest_world('hand1l') + rest_world('hand1r')) * 0.5
+    lateral = rest_world('hand1l') - rest_world('hand1r')
+    lateral.z = 0.0
+    if lateral.length <= 1e-7:
+        return {'changed': 0, 'reason': 'zero lateral axis'}
+    lateral.normalize()
+    details = {'version': version, 'sides': {}}
+    changed = 0
+    for side in ('l', 'r'):
+        clav_n = 'clavicle_' + ('left' if side == 'l' else 'right')
+        h1_n = 'hand1' + side
+        h2_n = 'hand2' + side
+        rot_n = 'hand_rot1' + side
+        pal_n = 'palm1' + side
+        p2_n = 'palm2' + side
+        p3_n = 'palm3' + side
+        ids = {name: groups[name].index for name in
+               (clav_n, h1_n, h2_n, pal_n, 'ik_updown')}
+        if 'body' in groups:
+            ids['body'] = groups['body'].index
+        if rot_n in groups:
+            ids[rot_n] = groups[rot_n].index
+        if p2_n in groups:
+            ids[p2_n] = groups[p2_n].index
+        if p3_n in groups:
+            ids[p3_n] = groups[p3_n].index
+        shoulder = rest_world(h1_n)
+        elbow = rest_world(h2_n)
+        wrist = (rest_world(rot_n) if rot_n in tgt.data.bones
+                 else rest_world(pal_n))
+        arm_vec = elbow - shoulder
+        arm_len = arm_vec.length
+        if arm_len <= 1e-7:
+            details['sides'][side] = {'reason': 'zero upper-arm axis'}
+            continue
+        arm_dir = arm_vec / arm_len
+        fore_vec = wrist - elbow
+        fore_len = max(fore_vec.length, 1e-7)
+        fore_dir = fore_vec / fore_len
+        side_lat = lateral if side == 'l' else -lateral
+        y_inner = abs((rest_world(clav_n) - torso_mid).dot(side_lat))
+        y_outer = max(abs((shoulder - torso_mid).dot(side_lat)), y_inner + 0.8)
+        y_span = max(0.6, y_outer - y_inner)
+        z_lo = min(shoulder.z, rest_world(clav_n).z) - 1.6
+        z_hi = max(shoulder.z, rest_world(clav_n).z) + 1.2
+        palm_sum = 0.0
+        rot_sum = 0.0
+        for vertex in mesh.data.vertices:
+            wmap = {item.group: float(item.weight) for item in vertex.groups}
+            uf = ((mesh.matrix_world @ vertex.co) - elbow).dot(fore_dir) / fore_len
+            if uf <= 0.90:
+                continue
+            palm_sum += wmap.get(ids[pal_n], 0.0)
+            if p2_n in ids:
+                palm_sum += wmap.get(ids[p2_n], 0.0)
+            if rot_n in ids:
+                rot_sum += wmap.get(ids[rot_n], 0.0)
+        wrist_n = pal_n if palm_sum >= rot_sum else (
+            rot_n if rot_n in ids else pal_n)
+        n_shaft = n_clav = n_wrist = n_cap = 0
+        for vertex in mesh.data.vertices:
+            wmap = {item.group: float(item.weight) for item in vertex.groups}
+            world = mesh.matrix_world @ vertex.co
+            offset = world - shoulder
+            along = offset.dot(arm_dir)
+            u = along / arm_len
+            radial = (offset - arm_dir * along).length
+            h1 = wmap.get(ids[h1_n], 0.0)
+            h2 = wmap.get(ids[h2_n], 0.0)
+            cl = wmap.get(ids[clav_n], 0.0)
+            ik = wmap.get(ids['ik_updown'], 0.0)
+            wr = wmap.get(ids[wrist_n], 0.0)
+            p2 = wmap.get(ids[p2_n], 0.0) if p2_n in ids else 0.0
+            p3 = wmap.get(ids[p3_n], 0.0) if p3_n in ids else 0.0
+            dirty = False
+
+            pair = h1 + h2
+            if pair > 0.12 and radial < 1.35 and 0.12 <= u <= 1.20:
+                share = _smoothstep01((u - 0.82) / 0.34)
+                new_h2 = pair * share
+                new_h1 = pair - new_h2
+                if abs(new_h1 - h1) > 1e-5:
+                    set_weight(h1_n, vertex.index, new_h1)
+                    set_weight(h2_n, vertex.index, new_h2)
+                    h1, h2 = new_h1, new_h2
+                    n_shaft += 1
+                    dirty = True
+
+            if cl > 0.02 and u > 0.28 and radial < 1.25:
+                move = cl * _smoothstep01((u - 0.28) / 0.14)
+                if move > 1e-5:
+                    set_weight(clav_n, vertex.index, cl - move)
+                    set_weight(h1_n, vertex.index, h1 + move)
+                    h1 += move
+                    cl -= move
+                    n_clav += 1
+                    dirty = True
+
+            fore_off = world - elbow
+            uf = fore_off.dot(fore_dir) / fore_len
+            rad_f = (fore_off - fore_dir * fore_off.dot(fore_dir)).length
+            if (0.74 <= uf <= 1.08 and rad_f < 1.55 and p2 + p3 < 0.05
+                    and (h2 + wr) > 0.15 and h2 > wr):
+                pair_w = h2 + wr
+                wr_share = 0.88 * _smoothstep01((uf - 0.74) / 0.28)
+                new_wr = max(wr, pair_w * wr_share)
+                if new_wr - wr > 1e-5:
+                    set_weight(h2_n, vertex.index, pair_w - new_wr)
+                    set_weight(wrist_n, vertex.index, new_wr)
+                    n_wrist += 1
+                    dirty = True
+
+            if ik > 0.10 and z_lo <= world.z <= z_hi:
+                lat = ((world - torso_mid).dot(side_lat) - y_inner) / y_span
+                if lat > 0.08:
+                    lat = max(0.0, min(1.35, lat))
+                    neck = _smoothstep01(
+                        (world.z - (rest_world(clav_n).z + 0.15)) / 1.10)
+                    chest = _smoothstep01(
+                        (shoulder.z - 1.4 - world.z) / 1.2) * (
+                            1.0 - _smoothstep01(lat))
+                    cap = (_smoothstep01((lat - 0.10) / 0.55)
+                           * (1.0 - 0.75 * neck) * (1.0 - chest))
+                    if cap > 0.06:
+                        peel = ik * min(0.78, cap)
+                        if peel > 1e-4:
+                            z_t = _smoothstep01(
+                                (world.z - (shoulder.z - 0.35)) / 1.15)
+                            to_cl = peel * (0.35 + 0.50 * z_t) * (
+                                1.0 - 0.35 * _smoothstep01(lat))
+                            set_weight('ik_updown', vertex.index, ik - peel)
+                            set_weight(clav_n, vertex.index, cl + to_cl)
+                            set_weight(h1_n, vertex.index, h1 + (peel - to_cl))
+                            n_cap += 1
+                            dirty = True
+            if dirty:
+                changed += 1
+        details['sides'][side] = {
+            'wrist_target': wrist_n,
+            'shaft': n_shaft,
+            'clavicle': n_clav,
+            'wrist': n_wrist,
+            'cap': n_cap,
+            'palm_sum': round(palm_sum, 3),
+            'rot_sum': round(rot_sum, 3),
+        }
+        print('[arm-deform] %s shaft=%d clav=%d wrist=%d(%s) cap=%d' % (
+            side, n_shaft, n_clav, n_wrist, wrist_n, n_cap))
+
+    mesh[marker] = version
+    mesh['mowas2_arm_shoulder_deform_details'] = json.dumps(
+        details, sort_keys=True)
+    if changed:
+        mesh.data.update()
+        bpy.context.view_layer.update()
+    print('[arm-deform] changed=%d version=%d' % (changed, version))
     return {'changed': changed, 'details': details}
 
 
@@ -8750,6 +14991,27 @@ def goh_sync_standard_mmd_tight_clothing(mesh, src, tgt, force=False):
     return {'changed': 0, 'reason': 'manual clothing correction required'}
 
 
+def goh_adjust_standard_mmd_garment_geometry(mesh, src, tgt, force=False):
+    """Manual-only compatibility entry point for the withdrawn MG4 experiment.
+
+    The MG4-specific knee bump failed full-crouch validation. No alignment or
+    export path calls this entry point. Explicit per-mesh diagnostic opt-in is
+    checked by the helper and cannot be bypassed with force=True.
+    """
+    mode = detect_source_mode(src=src, tgt=tgt)
+    route = _goh_route_from_scene()
+    from . import standard_mmd_garment_geometry as garment
+    if not garment.enabled(mode, route, mesh=mesh):
+        return {'changed': 0, 'reason': 'MG4 experiment opt-in required or incompatible route'}
+    result = garment.apply(mesh, src=src, tgt=tgt, source_mode=mode,
+                           route=route, force=force)
+    if result.get('changed'):
+        print('[garment-mmd] skirt=%d coat=%d knee=%d (geometry only)' % (
+            result.get('skirt_vertices', 0), result.get('coat_vertices', 0),
+            result.get('knee_vertices', 0)))
+    return result
+
+
 def goh_planC_hand_align(mesh, src, tgt, mirrored=False, force=False):
     """[DEPRECATED] 方案 C 手链后处理（已从流程移除，保留仅供诊断/回退）。
 
@@ -8784,11 +15046,12 @@ def goh_recover_wrist_anchor(mesh, src, tgt, mirrored=False, force=False):
     through the final forearm segment. Target rest bones and weights stay intact.
     """
     version = 1
+    operation_scene = _scene_for_objects(mesh, src, tgt)
     if not force and int(mesh.get('mowas2_forearm_retarget_version', 0)) >= 1:
         return 0
     if not force and int(mesh.get('mowas2_wrist_geometry_version', 0)) >= version:
         return 0
-    if not force and not _goh_wrist_stitch():
+    if not force and not _goh_wrist_stitch(operation_scene):
         return 0
     if (mesh.type != 'MESH' or src is None or src.type != 'ARMATURE'
             or tgt is None or tgt.type != 'ARMATURE'):
@@ -8897,10 +15160,11 @@ def goh_stitch_wrist_to_handrot(mesh, tgt, force=False):
     slot/short-arm hand2+hand_rot1 weights are left untouched.
     """
     version = 2
+    operation_scene = _scene_for_objects(mesh, tgt)
     previous = int(mesh.get('mowas2_wrist_stitch_version', 0))
     if not force and previous >= version:
         return 0
-    if not force and not _goh_wrist_stitch():
+    if not force and not _goh_wrist_stitch(operation_scene):
         return 0
     if mesh.type != 'MESH' or tgt is None or tgt.type != 'ARMATURE':
         return 0
@@ -9668,9 +15932,87 @@ def decimate_to_target(mesh, target_faces=21845, hand_ratio=0.7,
 # ═══════════════════════════════════════════════════════════════
 def _align_options_changed(mesh, src):
     """检测冻结几何选项是否变化；变化时必须从 PMX 干净重导。"""
+    from .goh_hand_profile import needs_rebuild as hand_needs_rebuild
+    operation_scene = _scene_for_objects(mesh, src)
+    if hand_needs_rebuild(mesh, _goh_hand_profile(operation_scene)):
+        return True
+    if _goh_lower_body_needs_rebuild(mesh, operation_scene):
+        return True
+    if (_goh_shoulder_mode(operation_scene) == 'SKELETON'
+            and int(mesh.get('mowas2_kk_collar_soften_version', 0)) > 0):
+        return True
+    from .source_attachment_weights import needs_source_attachment_rebuild
+    if needs_source_attachment_rebuild(mesh, src):
+        return True
+    if src is not None and detect_source_mode(src=src) == 'kk':
+        from . import goh_clothing_geometry
+        if (goh_clothing_geometry.enabled(
+                'kk', _goh_route_from_scene(scene=operation_scene))
+                and int(mesh.get('mowas2_body_curve_version', 0))
+                    < goh_clothing_geometry.BODY_CURVE_VERSION):
+            return True
+        shoulder_weights = int(mesh.get('mowas2_standard_mmd_anim_weight_version', 0))
+        if (int(mesh.get('mowas2_kk_arm_deform_version', 0)) < KK_ARM_DEFORM_VERSION
+                or int(mesh.get('mowas2_kk_arm_pivot_bridge_version', 0)) > 0
+                or (0 < shoulder_weights < STANDARD_MMD_SHOULDER_ANIM_WEIGHT_VERSION)):
+            return True
+        if ('mowas2_kk_shoulder_tune_version' in mesh
+                and mesh.get('mowas2_kk_shoulder_tune_signature')
+                    != _shoulder_pass_signature('kk_line', operation_scene)):
+            return True
+    if src is not None and detect_source_mode(src=src) == 'mmd':
+        shoulder_weights = int(mesh.get('mowas2_standard_mmd_anim_weight_version', 0))
+        if 0 < shoulder_weights < STANDARD_MMD_SHOULDER_SUPPORT_VERSION:
+            return True
+        if mesh.get('mowas2_neck_profile_settings') != _standard_mmd_neck_profile_signature():
+            return True
+        if mesh.get('mowas2_standard_torso_pose_settings') != _standard_mmd_torso_pose_signature(
+                operation_scene):
+            return True
+        if abs(float(mesh.get('mowas2_standard_source_shoulder_width', -1.0))
+               - _standard_mmd_source_shoulder_width(operation_scene)) > 1e-4:
+            return True
+        if abs(float(mesh.get('mowas2_animation_shoulder_width', -1.0))
+               - _goh_animation_shoulder_width(operation_scene)) > 1e-4:
+            return True
+        if int(mesh.get('mowas2_standard_mmd_deform_segments_version', 0)) \
+                != STANDARD_MMD_DEFORM_SEGMENTS_VERSION:
+            return True
+        if abs(float(mesh.get('mowas2_shoulder_narrow_ratio', -1.0))
+               - _goh_shoulder_narrow_ratio(operation_scene)) > 1e-4:
+            return True
+
+    # These passes mutate bound weights and cannot be safely replayed on top of
+    # an existing result.  Their saved signatures therefore force a clean PMX
+    # rebuild when a slider changed, including after Blender was restarted.
+    if str(mesh.get('mowas2_source_mode', '')) not in {'mmd', 'kk'}:
+        for marker, signature_key, pass_name in (
+                ('mowas2_shoulder_blade_guard_version',
+                 'mowas2_shoulder_blade_guard_signature', 'blade_guard'),
+                ('mowas2_shoulder_girdle_smooth_version',
+                 'mowas2_shoulder_girdle_smooth_signature', 'girdle_smooth'),
+                ('mowas2_shoulder_tip_tuck_version',
+                 'mowas2_shoulder_tip_tuck_signature', 'tip_tuck'),
+                ('mowas2_shoulder_round_version',
+                 'mowas2_shoulder_round_signature', 'round')):
+            if marker in mesh and mesh.get(signature_key) != \
+                    _shoulder_pass_signature(pass_name, operation_scene):
+                return True
     try:
         stored = mesh.get('mowas2_foot_scale')
-        if stored is not None and abs(float(stored) - _goh_foot_scale()) > 1e-4:
+        if stored is not None and abs(float(stored) - _goh_foot_scale(
+                operation_scene)) > 1e-4:
+            return True
+    except Exception:
+        pass
+
+    # Foot normalization v2 removes the weighted ground-lift squeeze from
+    # older frozen snapshots.  Rebuild once from the clean PMX when the marker
+    # is absent or still carries the pre-v2 behavior.
+    try:
+        if (mesh.get('mowas2_foot_normalized')
+                and int(mesh.get('mowas2_foot_normalization_version', 0))
+                < FOOT_NORMALIZATION_VERSION):
             return True
     except Exception:
         pass
@@ -9681,17 +16023,18 @@ def _align_options_changed(mesh, src):
         # Rebuild once from PMX so v4 starts from the untouched body silhouette.
         if body_version < 4:
             return True
-        if bool(mesh.get('mowas2_ik_updown_enabled', False)) != _goh_ik_updown_enabled():
+        if bool(mesh.get('mowas2_ik_updown_enabled', False)) != _goh_ik_updown_enabled(
+                operation_scene):
             return True
         if abs(float(mesh.get('mowas2_ik_updown_multiplier', 1.0))
-               - _goh_ik_updown_multiplier()) > 1e-4:
+               - _goh_ik_updown_multiplier(operation_scene)) > 1e-4:
             return True
     except Exception:
         pass
 
-    enabled = _goh_enlarge_head()
-    factor = _goh_head_scale()
-    follow = _goh_head_neck_follow()
+    enabled = _goh_enlarge_head(operation_scene)
+    factor = _goh_head_scale(operation_scene)
+    follow = _goh_head_neck_follow(operation_scene)
     try:
         stored_enabled = mesh.get('mowas2_head_enlarge_enabled')
         if stored_enabled is None:
@@ -9726,22 +16069,63 @@ def _align_options_changed(mesh, src):
     except Exception:
         pass
 
+    # Shoulder skin corrections require original source weights/coordinates.
+    # Rebuild through step 3, never silently change an already frozen export.
+    try:
+        if detect_source_mode(src=src) == 'mmd':
+            from .standard_arm_skinning import ARM_SKIN_VERSION
+            if int(mesh.get('mowas2_continuous_arm_version', 0)) < ARM_SKIN_VERSION:
+                return True
+            if int(mesh.get('mowas2_standard_mmd_arm_alignment_version', 0)) < \
+                    STANDARD_MMD_ARM_ALIGNMENT_VERSION:
+                return True
+    except Exception:
+        pass
+
     # 标准四级 MMD 的肩宽/肩根微调已烘焙进冻结几何；旧快照需重导一次。
     try:
         if _has_standard_mmd_shoulder_chain(src):
+            # Older snapshots used a full lateral snap and widened the MMD
+            # body with the 1.06/1.04/1.03 defaults.  Force one clean PMX
+            # rebuild so the narrowed skeleton and neutral defaults are baked
+            # exactly once.
+            if (not mesh.get('mowas2_standard_mmd_leg_anchor')
+                    or abs(float(mesh.get(
+                        'mowas2_standard_mmd_leg_lateral_factor', 1.0))
+                           - STANDARD_MMD_LEG_LATERAL_REANCHOR) > 1e-4):
+                return True
             if int(mesh.get('mowas2_standard_mmd_shoulder_tune_version', 0)) < \
                     STANDARD_MMD_SHOULDER_TUNE_VERSION:
+                return True
+            if mesh.get('mowas2_standard_mmd_scale_policy') != \
+                    STANDARD_MMD_SHOULDER_SCALE_POLICY:
+                return True
+            if int(mesh.get('mowas2_wrist_scale_version', 0)) < \
+                    STANDARD_MMD_WRIST_SCALE_VERSION:
+                return True
+            if int(mesh.get('mowas2_twist_neutralized_version', 0)) < \
+                    TWIST_NEUTRALIZE_VERSION:
                 return True
             if abs(float(mesh.get('mowas2_standard_mmd_shoulder_width_factor', 1.0))
                    - STANDARD_MMD_SHOULDER_WIDTH_FACTOR) > 1e-4:
                 return True
-            # Version 0 means the aligned snapshot has not been bound yet and
-            # can receive v2 directly.  Version 1 already contains the old
-            # axial-only mix, so rebuild from PMX rather than stacking v2 on it.
+            # Unbound aligned snapshots can receive the current shoulder pass.
+            # Old bound weights already contain the broad clavicle field and
+            # must be rebuilt instead of stacking the narrower pass over it.
             anim_weight_version = int(mesh.get(
                 'mowas2_standard_mmd_anim_weight_version', 0))
             if (0 < anim_weight_version
-                    < STANDARD_MMD_SHOULDER_ANIM_WEIGHT_VERSION):
+                    < STANDARD_MMD_SHOULDER_SUPPORT_VERSION):
+                return True
+            # v1 arm/shoulder deform rewrite peeled ik_updown onto the arm
+            # and damaged chest/upper-arm weights. Rebuild from PMX.
+            if int(mesh.get('mowas2_arm_shoulder_deform_version', 0)) >= 1:
+                return True
+            # A plan-C mesh that received the withdrawn pivot fit, or the
+            # reverted symmetric hand1 snap, has damaged shoulder weights and a
+            # mis-placed frozen cap. Rebuild once from PMX.
+            if (bool(mesh.get('gem2_narrow_shoulder_mesh'))
+                    and int(mesh.get('mowas2_narrow_pivot_fit_version', 0)) >= 1):
                 return True
             # Experimental clothing-sync v1-v5 changed weights/geometry.
             # Rebuild once from PMX; the retired compatibility entry point no
@@ -9754,18 +16138,53 @@ def _align_options_changed(mesh, src):
                         'mowas2_standard_mmd_arm_segment_version', 0))
                     < STANDARD_MMD_ARM_SEGMENT_VERSION):
                 return True
+            # v2 auto-apply was reverted; rebuild those frozen meshes out.
+            if int(mesh.get(
+                    'mowas2_standard_mmd_arm_segment_version', 0)) >= 2:
+                return True
+            if int(mesh.get('mowas2_upper_arm_straighten_version', 0)) >= 1:
+                return True
+            if int(mesh.get('mowas2_elbow_share_version', 0)) >= 1:
+                return True
+    except Exception:
+        pass
+
+    # 方案 C 旧快照把窄肩 rest 写进了动画骨架；重导一次，绑回原 rest，
+    # 避免动画肩宽被撑得比原 GOH 更大。
+    try:
+        if int(mesh.get('gem2_narrow_target_commit_version', 0)) > 0:
+            return True
     except Exception:
         pass
 
     # 方案 B/C 肩宽模式变化：冻结几何已固化，模式/系数改动必须重导对齐。
     try:
-        if str(mesh.get('mowas2_shoulder_mode', '')) != _goh_shoulder_mode():
-            return True
-        if abs(float(mesh.get('mowas2_shoulder_narrow_ratio', 1.0))
-               - _goh_shoulder_narrow_ratio()) > 1e-4:
+        if str(mesh.get('mowas2_shoulder_mode', '')) != _goh_shoulder_mode(
+                operation_scene):
             return True
         if str(mesh.get('mowas2_shoulder_attach', 'blend')) != \
-                _goh_shoulder_attach():
+                _goh_shoulder_attach(operation_scene):
+            return True
+        # attach='blend' v2 pins the elbow/wrist/hand chain to the reference
+        # rest. A snapshot frozen by v1 still carries the stretched forearm
+        # (+6.3%) and the broken clavicle gradient, so rebuild it once.
+        if (str(mesh.get('mowas2_shoulder_attach', 'blend')) == 'blend'
+                and int(mesh.get('mowas2_shoulder_attach_version', 0))
+                < NARROW_BLEND_ATTACH_VERSION):
+            return True
+        # v1 skipped local-Y hand-chain scale (no twist) but also left the
+        # palm off the GOH rest. v2 world-space hard-aligns it; rebuild once.
+        if int(mesh.get('mowas2_mmd_hand_chain_version', 0)) \
+                < MMD_HAND_CHAIN_UNSCALED_VERSION:
+            return True
+        if int(mesh.get('mowas2_arm_bone_ends_version', 0)) \
+                < GOH_ARM_BONE_ENDS_VERSION:
+            return True
+        if (not mesh.get('mowas2_continuous_arm_version')
+                and (STANDARD_MMD_ARM_SHOULDER_ENABLED
+                     or (src is not None and detect_source_mode(src=src) != 'mmd'))
+                and int(mesh.get('mowas2_forearm_retarget_version', 0))
+                < MMD_FOREARM_RETARGET_VERSION):
             return True
     except Exception:
         pass
@@ -9777,41 +16196,211 @@ def _align_options_changed(mesh, src):
         if pupil_version in (1, 2):
             return True
         if pupil_version > 0:
-            if bool(mesh.get('mowas2_pupil_depth_enabled', True)) != _goh_fix_pupil_depth():
+            if bool(mesh.get('mowas2_pupil_depth_enabled', True)) != _goh_fix_pupil_depth(
+                    operation_scene):
                 return True
-            if abs(float(mesh.get('mowas2_pupil_clearance',
-                                  _goh_pupil_clearance()))
-                   - _goh_pupil_clearance()) > 1e-5:
+            if abs(float(mesh.get(
+                    'mowas2_pupil_clearance',
+                    _goh_pupil_clearance(operation_scene)))
+                   - _goh_pupil_clearance(operation_scene)) > 1e-5:
                 return True
     except Exception:
         pass
     return False
 
 
-def _reimport_source(pmx_path, keep_tgt):
-    """删除旧源骨架/网格，从 pmx_path 重新导入，返回 (src, mesh, root)。
-    用于对齐期选项修改后的自动重对齐。"""
-    for o in list(bpy.data.objects):
-        if o.type == 'ARMATURE' and o is not keep_tgt:
-            bpy.data.objects.remove(o, do_unlink=True)
-    for o in list(bpy.data.objects):
-        if o.type == 'MESH':
-            bpy.data.objects.remove(o, do_unlink=True)
-    snapshot = _effective_mmd_import_snapshot(bpy.context.scene)
-    src, mesh = import_pmx(
-        pmx_path,
-        preset_name=snapshot['preset'],
-        preset_settings=snapshot['settings'],
-        preset_path=snapshot['preset_path'],
-        preset_sha256=snapshot['preset_sha256'])
-    root = src.parent if src.parent else src
-    return src, mesh, root
+def _source_owned_objects(src, mesh, root, keep_tgt=None, scene=None):
+    """Collect only removable objects owned by this source in this scene.
+
+    A generic parent empty is not proof of model ownership. MMD ROOT trees
+    may include their physics/accessory objects, but foreign rigs, converted
+    humans, shared scene objects and external consumers keep their ancestors.
+    This collector never changes Blender data.
+    """
+    scene = scene or bpy.context.scene
+    all_objects = set(bpy.data.objects)
+    scene_objects = set(scene.objects)
+    owned = set()
+
+    def collect(obj):
+        if obj is None or obj not in all_objects or obj in owned:
+            return
+        owned.add(obj)
+        for child in obj.children:
+            collect(child)
+
+    is_mmd_root = (root is not None and root is not src
+                   and (getattr(root, 'mmd_type', '') == 'ROOT'
+                        or root.get('mmd_type', '') == 'ROOT'))
+    if is_mmd_root:
+        collect(root)
+    collect(src)
+    collect(mesh)
+    protected = set()
+
+    def protect_tree(obj):
+        if obj in protected:
+            return
+        protected.add(obj)
+        for child in obj.children:
+            if child in owned:
+                protect_tree(child)
+
+    for obj in owned:
+        if (obj is keep_tgt or obj not in scene_objects
+                or any(user_scene is not scene for user_scene in obj.users_scene)
+                or obj.library is not None
+                or obj.type not in {'ARMATURE', 'MESH', 'EMPTY'}
+                or (obj.type == 'ARMATURE' and obj is not src)
+                or _human_rest_conversion_marked(obj)):
+            protect_tree(obj)
+            continue
+        allowed_rigs = {src, keep_tgt} if obj is mesh else {src}
+        if any(mod.type == 'ARMATURE' and mod.object is not None
+               and mod.object not in allowed_rigs for mod in obj.modifiers):
+            protect_tree(obj)
+
+    # A retained mesh/controller may still use the source rig, including
+    # protected foreign rigs parented under the old model's MMD ROOT.
+    for obj in (all_objects - owned) | protected:
+        for mod in obj.modifiers:
+            if mod.type == 'ARMATURE' and mod.object in owned:
+                protected.add(mod.object)
+        constraints = list(obj.constraints)
+        if obj.type == 'ARMATURE' and obj.pose is not None:
+            constraints.extend(constraint for bone in obj.pose.bones
+                               for constraint in bone.constraints)
+        for constraint in constraints:
+            for attribute in ('target', 'pole_target'):
+                target = getattr(constraint, attribute, None)
+                if target in owned:
+                    protected.add(target)
+            for entry in getattr(constraint, 'targets', ()):
+                target = getattr(entry, 'target', None)
+                if target in owned:
+                    protected.add(target)
+    for obj in tuple(protected):
+        parent = obj.parent
+        while parent in owned:
+            protected.add(parent)
+            parent = parent.parent
+
+    def depth(obj):
+        result = 0
+        parent = obj.parent
+        while parent in owned:
+            result += 1
+            parent = parent.parent
+        return result
+
+    return tuple(sorted(owned - protected,
+                        key=lambda obj: (depth(obj), obj.name), reverse=True))
 
 
-def resolve_scene():
-    """Resolve source, destination and mesh strictly within the active scene."""
-    scene = bpy.context.scene
-    scene_objects = list(scene.objects)
+def _remove_reimport_objects(objects):
+    """Remove an explicit object list and only its now-unused mesh/rig data."""
+    for obj in objects:
+        try:
+            data = obj.data
+            object_type = obj.type
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if data is not None and data.users == 0:
+                if object_type == 'MESH':
+                    bpy.data.meshes.remove(data)
+                elif object_type == 'ARMATURE':
+                    bpy.data.armatures.remove(data)
+        except (ReferenceError, RuntimeError) as exc:
+            print('[reimport] scoped cleanup skipped:', exc)
+
+
+def _reimport_source(pmx_path, keep_tgt, src=None, mesh=None, root=None):
+    """Import a clean PMX before replacing only this source's owned objects.
+
+    Never clear every mesh/armature in the .blend. Failed or half-completed
+    imports leave the original source and target available for recovery.
+    """
+    pmx_path = _normalized_pmx_path(pmx_path)
+    if not pmx_path or not os.path.isfile(pmx_path):
+        raise FileNotFoundError('Source PMX not found: ' + str(pmx_path))
+    if src is None or mesh is None:
+        resolved_src, _resolved_tgt, resolved_mesh, resolved_root = resolve_scene()
+        src = src if src is not None else resolved_src
+        mesh = mesh if mesh is not None else resolved_mesh
+        root = root if root is not None else resolved_root
+    if src is keep_tgt or not _pmx_belongs_to_source(pmx_path, src, mesh, root):
+        raise RuntimeError('Source PMX does not belong to the current source')
+    scene = _scene_for_objects(src, mesh, keep_tgt)
+    if scene is None:
+        raise RuntimeError('Source objects are not linked to a Blender scene')
+    if scene is not bpy.context.scene:
+        raise RuntimeError(
+            'PMX reimport requires the source scene to be the active Blender scene')
+    owned = _source_owned_objects(src, mesh, root, keep_tgt, scene)
+    before = set(bpy.data.objects)
+    selected = list(bpy.context.selected_objects)
+    active = bpy.context.view_layer.objects.active
+    snapshot = _effective_mmd_import_snapshot(scene)
+    try:
+        new_src, new_mesh = import_pmx(
+            pmx_path,
+            preset_name=snapshot['preset'],
+            preset_settings=snapshot['settings'],
+            preset_path=snapshot['preset_path'],
+            preset_sha256=snapshot['preset_sha256'],
+            require_new_objects=True)
+        if (new_src in before or new_mesh in before
+                or new_src not in set(scene.objects)
+                or new_mesh not in set(scene.objects)
+                or not len(new_src.data.bones)
+                or not len(new_mesh.data.polygons)):
+            raise RuntimeError('PMX reimport did not create a complete new source')
+        new_root = new_src.parent if new_src.parent else new_src
+        if new_root in before:
+            raise RuntimeError('PMX reimport reused the existing source root')
+    except Exception:
+        created = [obj for obj in bpy.data.objects if obj not in before]
+        _remove_reimport_objects(reversed(created))
+        _human_rest_restore_selection(scene, selected, active)
+        raise
+    _remove_reimport_objects(owned)
+    print('[reimport] replaced %d source-owned objects; unrelated/shared data kept'
+          % len(owned))
+    return new_src, new_mesh, new_root
+
+
+def _maybe_reimport_source(pmx_path, tgt, src, mesh, root):
+    """Reimport only when the PMX is the current source. Never swap models."""
+    pmx_path = _normalized_pmx_path(pmx_path)
+    if not pmx_path or not os.path.isfile(pmx_path):
+        print('[reimport] skip: no PMX for', getattr(src, 'name', '?'))
+        return src, mesh, root, False
+    if not _pmx_belongs_to_source(pmx_path, src, mesh, root):
+        print('[reimport] refuse replacing %s with %s'
+              % (getattr(src, 'name', '?'), os.path.basename(pmx_path)))
+        return src, mesh, root, False
+    src, mesh, root = _reimport_source(pmx_path, tgt, src, mesh, root)
+    return src, mesh, root, True
+
+
+def _is_hs2_pipeline_object(obj):
+    # Adopted scene sources are borrowed, not owned/deletable. Their dedicated
+    # source collection identifies them without adding tags to user objects.
+    return bool(obj.get('gem2_hs2_owner') or any(
+        col.get('gem2_hs2_owner') and col.get('source_kind') == 'SCENE'
+        for col in obj.users_collection))
+
+
+def resolve_scene(scene=None):
+    """Resolve source, destination and mesh within one Blender scene.
+
+    ``scene`` remains optional for existing UI callers, but explicit callers
+    can now resolve a non-active scene without borrowing its source/target
+    from the active view layer.
+    """
+    scene = scene or bpy.context.scene
+    # HS2 has its own explicit pointers and solver scene. Its retained native
+    # rig is usually larger than a PMX rig; never let it steal PMX UI actions.
+    scene_objects = [obj for obj in scene.objects if not _is_hs2_pipeline_object(obj)]
     arms = sorted([obj for obj in scene_objects if obj.type == 'ARMATURE'],
                   key=lambda arm: len(arm.data.bones))
     if not arms:
@@ -9830,10 +16419,12 @@ def resolve_scene():
     converted = [obj for obj in scene_objects
                  if obj.type == 'MESH'
                  and _human_rest_conversion_marked(obj)]
-    active = bpy.context.view_layer.objects.active
+    active = (bpy.context.view_layer.objects.active
+              if scene is bpy.context.scene else None)
     mesh = active if active in converted else None
     if mesh is None and converted:
-        selected = [obj for obj in converted if obj.select_get()]
+        selected = [obj for obj in converted
+                    if _object_selected_in_scene(obj, scene)]
         if len(selected) == 1:
             mesh = selected[0]
         elif len(converted) == 1:
@@ -9904,6 +16495,32 @@ def resolve_scene():
         raise RuntimeError(_("mowas2.err.scene_no_mesh"))
     root = src.parent if src and src.parent else src
     return src, tgt, mesh, root
+
+
+def _object_selected_in_scene(obj, scene):
+    """Read selection from *scene*'s view layer, never the active UI layer.
+
+    ``Object.select_get()`` without a ``view_layer`` argument consults the
+    current UI view layer.  That is harmless for the ordinary active-scene
+    path, but it made ``resolve_scene(explicit_scene)`` choose a mesh selected
+    in a different scene whenever the same object was linked to both.  An
+    explicit scene must use one of its own view layers or report no selection.
+    """
+    if obj is None or scene is None:
+        return False
+    active_scene = getattr(getattr(bpy, 'context', None), 'scene', None)
+    if scene is active_scene:
+        try:
+            return bool(obj.select_get())
+        except (AttributeError, ReferenceError, RuntimeError, TypeError):
+            return False
+    try:
+        layers = list(scene.view_layers)
+        if not layers:
+            return False
+        return bool(obj.select_get(view_layer=layers[0]))
+    except (AttributeError, ReferenceError, RuntimeError, TypeError):
+        return False
 
 
 _MMD_PIPELINE_PRESET = '__PIPELINE__'
@@ -9978,28 +16595,46 @@ def list_mmd_import_presets():
     return output
 
 
-def _mmd_import_preset_items(_self, context):
+_mmd_preset_numbers = globals().get('_mmd_preset_numbers', {
+    _MMD_PIPELINE_PRESET: 0, _MMD_RECOMMENDED_PRESET: 1,
+})
+
+
+def _stable_preset_number(identity, registry, occupied):
+    if identity not in registry:
+        number = int.from_bytes(hashlib.sha256(identity.encode('utf-8')).digest()[:4], 'big') & 0x7fffffff
+        while number in occupied:
+            number = (number + 1) & 0x7fffffff
+        registry[identity] = number
+        occupied.add(number)
+    return registry[identity]
+
+
+def _mmd_import_preset_items(props, context):
     global _mmd_preset_item_cache
     paths = list_mmd_import_presets()
     ordered = []
     recommended_path = paths.get(_MMD_RECOMMENDED_PRESET)
     if recommended_path:
         ordered.append((_MMD_RECOMMENDED_PRESET,
-                        'GEM2 GOH + MOWAS2 Lossless', recommended_path))
-    ordered.append((_MMD_PIPELINE_PRESET, 'Pipeline defaults',
-                    'Built-in lossless PMX pipeline settings'))
+                        _('ui.preset.lossless'), recommended_path))
+    ordered.append((_MMD_PIPELINE_PRESET, _('ui.preset.defaults'),
+                    _('ui.preset.defaults_desc')))
     for name, path in sorted(paths.items(), key=lambda item: item[0].casefold()):
         if name != _MMD_RECOMMENDED_PRESET:
             ordered.append((name, name, path))
-    scene = getattr(context, 'scene', None)
+    scene = _scene_for_props(props, fallback=getattr(context, 'scene', None))
     captured_name = str(scene.get(_MMD_SCENE_PRESET_KEY, '') if scene else '')
     known = {item[0] for item in ordered}
     if captured_name == 'Pipeline defaults':
         captured_name = _MMD_PIPELINE_PRESET
     if captured_name and captured_name not in known:
         ordered.append((captured_name, captured_name,
-                        'Captured immutable preset snapshot'))
-    _mmd_preset_item_cache = ordered
+                        _('ui.preset.captured_desc')))
+    occupied = set(_mmd_preset_numbers.values())
+    _mmd_preset_item_cache = [
+        (name, label, description, _stable_preset_number(name, _mmd_preset_numbers, occupied))
+        for name, label, description in ordered]
     return _mmd_preset_item_cache
 
 
@@ -10184,26 +16819,139 @@ def _stored_mmd_import_snapshot(scene):
         return None
 
 
-def _effective_mmd_import_snapshot(scene, props=None):
+def _effective_mmd_import_snapshot(scene, props=None, *, preset_name=None,
+                                   refresh=False, readonly=False):
+    global _mowas2_settings_restore_depth
     props = props or getattr(scene, 'mowas2_props', None)
     selected = _normalized_mmd_preset_name(
+        preset_name if preset_name is not None else
         getattr(props, 'mmd_import_preset', _MMD_PIPELINE_PRESET))
     stored = _stored_mmd_import_snapshot(scene)
-    if stored is not None and stored['preset'] == selected:
-        return stored
-    return _store_mmd_import_snapshot(
-        scene, mmd_import_preset_snapshot(selected))
+    if stored is not None:
+        try:
+            _validate_pipeline_mmd_invariants(stored['settings'])
+        except ValueError:
+            stored = None
+    snapshot = stored
+    warning = ''
+    if refresh or stored is None or stored['preset'] != selected:
+        try:
+            candidate = mmd_import_preset_snapshot(selected)
+            _validate_pipeline_mmd_invariants(candidate['settings'])
+            snapshot = candidate
+        except (OSError, TypeError, ValueError) as exc:
+            snapshot = stored or mmd_import_preset_snapshot(_MMD_PIPELINE_PRESET)
+            warning = _('ui.preset.fallback', name=selected,
+                        active=snapshot['preset'], error=str(exc))
+    if readonly:
+        return snapshot
+    if snapshot is not stored:
+        _store_mmd_import_snapshot(scene, snapshot)
+    if warning or refresh or preset_name is not None or snapshot is not stored:
+        if props is not None:
+            identifier = (_MMD_PIPELINE_PRESET if snapshot['preset'] == 'Pipeline defaults'
+                          else snapshot['preset'])
+            _mowas2_settings_restore_depth += 1
+            try:
+                if props.mmd_import_preset != identifier:
+                    props.mmd_import_preset = identifier
+                props.mmd_preset_warning = warning
+            finally:
+                _mowas2_settings_restore_depth -= 1
+        if warning:
+            print('[MOWAS2] WARNING:', warning)
+    return snapshot
+
+
+def _normalized_pmx_path(value):
+    """Return an absolute PMX path that works for Blender ``//`` paths."""
+    if not value:
+        return ''
+    try:
+        raw = os.path.expandvars(os.path.expanduser(str(value).strip()))
+        if not raw:
+            return ''
+        return os.path.abspath(bpy.path.abspath(raw))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return ''
+
+
+def _pmx_belongs_to_source(pmx_path, src=None, mesh=None, root=None):
+    """True when this PMX is the current source, not a leftover panel file."""
+    path = _normalized_pmx_path(pmx_path)
+    if not path:
+        return False
+    path_key = os.path.normcase(path)
+    stem = os.path.splitext(os.path.basename(path))[0].casefold()
+    for obj in (src, mesh, root):
+        if obj is None:
+            continue
+        for key in ('gem2_pmx_path', 'mowas2_pmx_path'):
+            try:
+                stored = _normalized_pmx_path(obj.get(key))
+            except (AttributeError, ReferenceError, RuntimeError):
+                stored = ''
+            if stored and os.path.normcase(stored) == path_key:
+                return True
+        name = str(getattr(obj, 'name', '') or '').casefold()
+        if stem and name and (stem in name or name in stem):
+            return True
+    return False
+
+
+def _resolve_source_pmx_path(mesh=None, src=None, explicit=None):
+    """Resolve the PMX that belongs to the current scene source.
+
+    The panel path is often a remembered setting from a previous model.
+    Never return that leftover file just because it still exists on disk.
+    """
+    scene_paths = []
+    seen = set()
+    for obj in (src, mesh):
+        if obj is None:
+            continue
+        for key in ('gem2_pmx_path', 'mowas2_pmx_path'):
+            try:
+                path = _normalized_pmx_path(obj.get(key))
+            except (AttributeError, ReferenceError, RuntimeError):
+                path = ''
+            if not path or not os.path.isfile(path):
+                continue
+            mark = os.path.normcase(path)
+            if mark in seen:
+                continue
+            seen.add(mark)
+            scene_paths.append(path)
+    explicit_path = _normalized_pmx_path(explicit)
+    for path in scene_paths:
+        if _pmx_belongs_to_source(path, src, mesh):
+            if (explicit_path and os.path.isfile(explicit_path)
+                    and os.path.normcase(explicit_path)
+                    != os.path.normcase(path)):
+                print('[pmx] ignore stale panel path %s; keep scene source %s'
+                      % (os.path.basename(explicit_path),
+                         os.path.basename(path)))
+            return path
+    if (explicit_path and os.path.isfile(explicit_path)
+            and _pmx_belongs_to_source(explicit_path, src, mesh)):
+        return explicit_path
+    if scene_paths:
+        return scene_paths[0]
+    if explicit_path and os.path.isfile(explicit_path) and src is None and mesh is None:
+        return explicit_path
+    if explicit_path and os.path.isfile(explicit_path):
+        print('[pmx] refuse panel path %s for source %s'
+              % (os.path.basename(explicit_path),
+                 getattr(src, 'name', None) or getattr(mesh, 'name', '?')))
+    return ''
 
 
 def import_pmx(filepath, types=None, preset_name=None, preset_settings=None,
-               preset_path='', preset_sha256=''):
+               preset_path='', preset_sha256='', require_new_objects=False):
     """步骤1：按已验证的 MMD Tools 预设导入 PMX。返回 (arm_obj, mesh_obj)。"""
     scene = bpy.context.scene
-    if preset_settings is None and preset_name is None:
-        snapshot = _effective_mmd_import_snapshot(scene)
-    elif preset_settings is None:
-        snapshot = _validated_mmd_import_snapshot(
-            mmd_import_preset_snapshot(preset_name))
+    if preset_settings is None:
+        snapshot = _effective_mmd_import_snapshot(scene, preset_name=preset_name)
     else:
         snapshot = _validated_mmd_import_snapshot({
             'preset': preset_name or 'Captured settings',
@@ -10221,15 +16969,62 @@ def import_pmx(filepath, types=None, preset_name=None, preset_settings=None,
     operator_settings = dict(settings)
     operator_settings['types'] = set(operator_settings['types'])
     operator_settings['filepath'] = filepath
+    before = set(bpy.data.objects)
     bpy.ops.mmd_tools.import_model(**operator_settings)
-    arms = [o for o in bpy.data.objects if o.type == 'ARMATURE']
+    new_objects = [obj for obj in bpy.data.objects
+                   if obj not in before and _scene_contains(scene, obj)]
+    arms = [obj for obj in new_objects if obj.type == 'ARMATURE']
+    if not arms and not require_new_objects:
+        arms = [obj for obj in scene.objects if obj.type == 'ARMATURE']
     arm = max(arms, key=lambda a: len(a.data.bones)) if arms else None
-    big = [o for o in bpy.data.objects if o.type == 'MESH'
-           and len(o.data.vertices) > 500]
-    mesh = max(big, key=lambda o: len(o.data.vertices)) if big else None
+    meshes = [obj for obj in new_objects if obj.type == 'MESH'
+              and len(obj.data.vertices) > 500]
+    if not meshes and not require_new_objects:
+        meshes = [obj for obj in scene.objects if obj.type == 'MESH'
+                  and len(obj.data.vertices) > 500]
+    mesh = max(meshes, key=lambda o: len(o.data.vertices)) if meshes else None
     if arm is None or mesh is None:
         raise RuntimeError(_("mowas2.err.pmx_objects_missing",
                              file=os.path.basename(filepath)))
+    if require_new_objects:
+        # MMD Tools can report FINISHED after catching an import exception.
+        # A reimport must not mistake existing objects or a half-imported rig
+        # for a successful replacement, or change their PMX provenance.
+        existing_data = {obj.data for obj in before if obj.data is not None}
+        if (not len(arm.data.bones) or not len(mesh.data.polygons)
+                or arm.data in existing_data or mesh.data in existing_data):
+            raise RuntimeError('PMX reimport did not create a complete new source')
+    from .source_attachment_weights import normalize_kk_bone_identities
+    normalize_kk_bone_identities(
+        arm, [obj for obj in new_objects if obj.type == 'MESH'])
+    resolved_path = _normalized_pmx_path(filepath)
+    if resolved_path:
+        # Keep a scene-local fallback for full export/re-alignment after a
+        # remembered panel setting or relative path has become stale.
+        arm['gem2_pmx_path'] = resolved_path
+        mesh['gem2_pmx_path'] = resolved_path
+        try:
+            from .source_materials import capture_blender_provenance
+            provenance = capture_blender_provenance(mesh, arm, resolved_path)
+            if provenance.get('captured'):
+                print('[pmx-materials] captured exact source indices:',
+                      provenance['captured'])
+            else:
+                print('[pmx-materials] provenance disabled:',
+                      provenance.get('reason', 'unknown mismatch'))
+        except (OSError, ValueError) as exc:
+            # Provenance is auxiliary. A valid MMD Tools import must remain
+            # usable when an unusual PMX layout cannot be verified exactly.
+            print('[pmx-materials] provenance unavailable:', exc)
+        # Workbench's external normals and opt-in colour preview are separate
+        # from the lossless geometry preset. Both require finalized provenance;
+        # ordinary PMX imports and existing scenes are not retrofitted.
+        try:
+            from .kkwb_normals import process_workbench_materials
+            process_workbench_materials(mesh, arm, resolved_path, scene=scene)
+        except Exception as exc:
+            # Optional sidecar assets must never invalidate a valid PMX import.
+            print('[kkwb-materials] auxiliary material import unavailable:', exc)
     return arm, mesh
 
 
@@ -10482,8 +17277,8 @@ def build_target_from_mdl(mdl_path, name='skin_Armature',
     Blender display frames while raw MDL metadata remains authoritative.
     """
     from . import mdl_io
-    with open(mdl_path, 'r', encoding='utf-8', errors='ignore') as f:
-        content = f.read()
+    from .mdl_resources import read_resource_text
+    content = read_resource_text(mdl_path)
     root_bones, mesh_parent_name = mdl_io.parse_mdl(content)
     tgt = mdl_io.build_armature(
         'skin', root_bones, mesh_parent_name, mdl_path,
@@ -10740,6 +17535,15 @@ def convert_human_rest_scene(scene, mdl_path, mesh_name='',
                              source_armature_name='', target_armature_name='',
                              duplicate_mesh=False, exact_reverse=True):
     """Convert imported GEM2 human meshes without invoking the PMX pipeline."""
+    # This path creates armatures through Blender's edit-mode operators and
+    # updates the active view layer while transferring the mesh.  Accepting a
+    # non-active Scene here is unsafe: ``build_target_from_mdl`` would link the
+    # new armature to the active collection, while selection/mode operations
+    # would still address the active scene.  Refuse that ambiguous call early
+    # instead of silently mixing two scenes.
+    if scene is None or scene is not bpy.context.scene:
+        raise RuntimeError(
+            _("mowas2.err.active_scene_required"))
     if not mdl_path or not os.path.isfile(bpy.path.abspath(str(mdl_path))):
         raise RuntimeError('Destination human MDL not found: ' + str(mdl_path))
     original_active = bpy.context.view_layer.objects.active
@@ -10874,10 +17678,12 @@ def convert_human_rest_scene(scene, mdl_path, mesh_name='',
 
 
 def _ensure_bundled_target_variant(src, tgt, mesh, root, pmx_path=None,
-                                    force_short=False, force_long=False):
+                                    force_short=False, force_long=False,
+                                    allow_frozen_rebuild=True):
     """Optional helper to swap the two bundled GOH rests.
 
-    GOH no longer auto-invokes this; the user-selected skeleton is kept.
+    Custom targets are kept verbatim. Export callers disable frozen rebuilds;
+    only an explicit alignment request may replace a frozen source.
 
     Older scenes often keep ``samples/goh_skin.mdl`` even after the long-arm
     option was enabled. That short template shares the same torso and shoulder
@@ -10890,12 +17696,19 @@ def _ensure_bundled_target_variant(src, tgt, mesh, root, pmx_path=None,
     """
     if force_short and force_long:
         raise ValueError('Target variant cannot be both short and long')
-    short_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                              'samples', 'goh_skin.mdl')
+    operation_scene = _scene_for_objects(src, mesh, tgt)
+    # ``build_target_from_mdl`` and the PMX reimport fallback use the active
+    # Blender collection/view layer.  Do not let an explicit object from an
+    # inactive scene cause a replacement to be created in the wrong scene.
+    if operation_scene is None or operation_scene is not bpy.context.scene:
+        raise RuntimeError(
+            _("mowas2.err.active_scene_required"))
+    short_path = GOH_SHORT_ARM_MDL
     long_path = GOH_DEFAULT_MDL
     desired = (long_path if force_long else
                (short_path if force_short else
-                (long_path if _goh_gfa_longarm() else short_path)))
+                (long_path if _goh_gfa_longarm(operation_scene)
+                 else short_path)))
     current = tgt.get('gem2_mdl_path') if tgt else None
     if not current:
         return src, tgt, mesh, root, False
@@ -10908,25 +17721,77 @@ def _ensure_bundled_target_variant(src, tgt, mesh, root, pmx_path=None,
     frozen = bool(mesh.get('mowas2_frozen')) or (
         not any(mod.type == 'ARMATURE' for mod in mesh.modifiers)
         and mesh.parent == tgt)
-    if frozen and (not pmx_path or not os.path.isfile(pmx_path)):
+    if frozen and not allow_frozen_rebuild:
+        print('[target] frozen export: keep the current rest and geometry; '
+              'run alignment explicitly to change the bundled template')
+        return src, tgt, mesh, root, False
+    pmx_path = _resolve_source_pmx_path(mesh, src, pmx_path)
+    if frozen and not pmx_path:
         raise RuntimeError(_("mowas2.err.longarm_requires_pmx"))
+    if frozen and not _pmx_belongs_to_source(pmx_path, src, mesh, root):
+        raise RuntimeError('Source PMX does not match the frozen model')
+
+    owned = set(_source_owned_objects(src, mesh, root, keep_tgt=tgt,
+                                      scene=operation_scene))
+    if tgt.library or len(tgt.users_scene) > 1:
+        raise RuntimeError('Cannot replace a shared or linked animation target')
+    for obj in bpy.data.objects:
+        if obj is tgt or obj in owned:
+            continue
+        constraints = list(obj.constraints)
+        if obj.type == 'ARMATURE' and obj.pose is not None:
+            constraints.extend(constraint for bone in obj.pose.bones
+                               for constraint in bone.constraints)
+        constrained = any(
+            getattr(constraint, attribute, None) is tgt
+            for constraint in constraints for attribute in ('target', 'pole_target'))
+        constrained = constrained or any(
+            getattr(entry, 'target', None) is tgt
+            for constraint in constraints
+            for entry in getattr(constraint, 'targets', ()))
+        if (obj.parent is tgt or any(
+                mod.type == 'ARMATURE' and mod.object is tgt
+                for mod in obj.modifiers) or constrained):
+            raise RuntimeError('Animation target is used by another object: ' + obj.name)
 
     old_name = tgt.name
     old_data = tgt.data
+    objects_before = set(bpy.data.objects)
+    selected_before = list(bpy.context.selected_objects)
+    active_before = bpy.context.view_layer.objects.active
+    try:
+        replacement = build_target_from_mdl(desired, name=old_name + '_replacement')
+        if frozen:
+            src, mesh, root, ok = _maybe_reimport_source(
+                pmx_path, replacement, src, mesh, root)
+            if not ok:
+                raise RuntimeError('Frozen source could not be rebuilt for the new target')
+    except Exception:
+        # A bad MDL or failed PMX import must leave the original target intact.
+        for created in set(bpy.data.objects) - objects_before:
+            data = created.data
+            bpy.data.objects.remove(created, do_unlink=True)
+            if data is not None and data.users == 0:
+                if isinstance(data, bpy.types.Armature):
+                    bpy.data.armatures.remove(data)
+                elif isinstance(data, bpy.types.Mesh):
+                    bpy.data.meshes.remove(data)
+        _human_rest_restore_selection(operation_scene, selected_before, active_before)
+        raise
     bpy.data.objects.remove(tgt, do_unlink=True)
     if old_data.users == 0:
         bpy.data.armatures.remove(old_data)
-    tgt = build_target_from_mdl(desired, name=old_name)
+    tgt = replacement
+    tgt.name = old_name
     try:
-        bpy.context.scene.mowas2_props.mdl_path = desired
+        operation_scene.mowas2_props.mdl_path = desired
     except Exception:
         pass
     print('[target] bundled template switched:', os.path.basename(current),
           '->', os.path.basename(desired))
 
     if frozen:
-        src, mesh, root = _reimport_source(pmx_path, tgt)
-        print('[target] frozen short-arm mesh reimported from PMX')
+        print('[target] frozen mesh reimported from PMX')
     return src, tgt, mesh, root, True
 
 
@@ -10944,7 +17809,7 @@ def _assert_legacy_pmx_scene(mesh, target=None):
             'human conversion/export path instead of PMX alignment')
     if target is None:
         return
-    scene = bpy.context.scene
+    scene = _scene_for_objects(mesh, target)
     for candidate in scene.objects:
         if candidate.type != 'MESH' \
                 or not _human_rest_conversion_marked(candidate):
@@ -10960,6 +17825,116 @@ def _assert_legacy_pmx_scene(mesh, target=None):
                 'running PMX alignment')
 
 
+def _cleanup_source_physics(src, mesh, root, tgt):
+    """Remove only this MMD ROOT's disposable rigid/joint object trees."""
+    if (root is None or root is src
+            or not (getattr(root, 'mmd_type', '') == 'ROOT'
+                    or root.get('mmd_type', '') == 'ROOT')):
+        return 0
+    def is_physics_group(obj):
+        if obj.type != 'EMPTY':
+            return False
+        if (getattr(obj, 'mmd_type', '') in {'RIGID_GRP_OBJ', 'JOINT_GRP_OBJ'}
+                or obj.get('mmd_type', '') in {'RIGID_GRP_OBJ', 'JOINT_GRP_OBJ'}):
+            return True
+        base, separator, suffix = obj.name.rpartition('.')
+        name = base if separator and suffix.isdigit() else obj.name
+        return name in {'rigidbodies', 'joints'}
+
+    groups = {obj for obj in root.children if is_physics_group(obj)}
+
+    def in_physics_tree(obj):
+        parent = obj
+        while parent is not None and parent is not root:
+            if parent in groups:
+                return True
+            parent = parent.parent
+        return False
+
+    disposable = [obj for obj in _source_owned_objects(src, mesh, root, tgt)
+                  if obj not in {src, mesh, root, tgt} and in_physics_tree(obj)]
+    names = {obj.name for obj in disposable}
+    _remove_reimport_objects(disposable)
+    return len(names - {obj.name for obj in bpy.data.objects})
+
+
+def _isolate_source_mesh_data(mesh):
+    """Freeze must not rewrite retained external instances or their Shape Keys."""
+    if mesh.data.users > 1:
+        mesh.data = mesh.data.copy()
+        print('[1.5] mesh data made single-user; external instances kept')
+
+
+def _cleanup_source_mesh_instances(src, mesh, root, tgt):
+    """Prune same-data duplicates only inside this removable source tree."""
+    duplicates = [obj for obj in _source_owned_objects(src, mesh, root, tgt)
+                  if obj is not mesh and obj.type == 'MESH'
+                  and obj.data is mesh.data]
+    _remove_reimport_objects(duplicates)
+    _isolate_source_mesh_data(mesh)
+    print('[1.5] mesh data users after scoped cleanup:', mesh.data.users)
+
+
+def _align_source_pre_freeze(src, tgt, mesh, root, ground_z):
+    """Shared source-pose alignment; callers own freeze and geometry order.
+
+    Return the possibly temporary narrow target and the source/mirror policy.
+    Do not bind back, freeze vertices, save a .blend, or run body/head sliders
+    here: align-only and export retain their existing downstream contracts.
+    """
+    from .source_attachment_weights import normalize_kk_bone_identities
+    normalize_kk_bone_identities(src, [mesh])
+    operation_scene = _scene_for_objects(src, tgt, mesh)
+    mode = detect_source_mode(tgt=tgt, src=src)
+    if mode == 'mmd':
+        # Standard MMD import orientation is not KK's left/right convention.
+        mirrored = False
+        print('[2] MMD 源 (%s): 跳过镜像判定, mirrored=False' % src.name)
+    else:
+        mirrored = is_source_mirrored(src, tgt)
+        print('[2] mirrored:', mirrored)
+
+    from .source_attachment_weights import prepare_source_attachment_weights
+    prepare_source_attachment_weights(mesh, src)
+    align_rigid(src, tgt, mesh, root, mirrored, ground_z)
+    _capture_standard_mmd_shoulder_shape(src)
+    print('[3] rigid fit done')
+
+    mesh['gem2_bind_target_name'] = tgt.name
+    if (_goh_shoulder_mode(operation_scene) == 'SKELETON'
+            and not mesh.get('mowas2_frozen')):
+        src_span = goh_measure_source_shoulder(src, operation_scene)
+        nc = goh_build_narrow_target_from_mdl(
+            tgt, src_span, ratio=_goh_shoulder_narrow_ratio(operation_scene),
+            attach=_goh_shoulder_attach(operation_scene),
+            center_on_reference=(mode == 'mmd'))
+        if nc.get('target') is not None:
+            tgt = nc['target']
+            mesh['mowas2_narrow_translate_l'] = float(nc.get('translate_l') or 0.0)
+            mesh['mowas2_narrow_translate_r'] = float(nc.get('translate_r') or 0.0)
+            print('[3.2] plan-C narrow target active:',
+                  tgt.name, '| bind-back:', mesh['gem2_bind_target_name'])
+        else:
+            print('[3.2] plan-C narrow target unavailable:',
+                  nc.get('reason', 'unknown'))
+
+    if _goh_hand_split(operation_scene):
+        n_gfa = goh_gfa_bone_align(src, tgt, mesh, source_mode=mode)
+        print('[3.25] GFA bone align moved:', n_gfa)
+    pose, ang = align_arms_auto(src, tgt, mirrored, source_mode=mode)
+    print('[4] arms posed (pose=%s, %.1f°)' % (pose, ang))
+    print('[4.5] hands posed')
+
+    if mode == 'mmd':
+        leg_anchor = goh_anchor_standard_mmd_leg_joints(src, tgt, mirrored=mirrored)
+        mesh['mowas2_standard_mmd_leg_anchor'] = bool(leg_anchor.get('changed'))
+        mesh['mowas2_standard_mmd_leg_lateral_factor'] = float(
+            leg_anchor.get('lateral_factor', STANDARD_MMD_LEG_LATERAL_REANCHOR))
+        print('[4.6] standard-MMD leg anchors:', leg_anchor)
+    return tgt, mode, mirrored
+
+
+@_transactional_pipeline_entry
 def align_only(output_dir=None, ground_z=GROUND_Z, pmx_path=None):
     """仅对齐：把源模型整体刚性拟合到目标骨架（头/身/腿摆好、贴地、手臂垂落）。
     不绑骨、不减面、不导出 —— 供面板【步骤3 摆好头身腿】使用。
@@ -10969,12 +17944,30 @@ def align_only(output_dir=None, ground_z=GROUND_Z, pmx_path=None):
     if not output_dir:
         output_dir = OUT_DEFAULT
     src, tgt, mesh, root = resolve_scene()
+    operation_scene = _scene_for_objects(src, tgt, mesh)
     _assert_legacy_pmx_scene(mesh, tgt)
-    props = getattr(bpy.context.scene, 'mowas2_props', None)
+    pmx_path = _resolve_source_pmx_path(mesh, src, pmx_path)
+    props = getattr(operation_scene, 'mowas2_props', None)
     route = str(getattr(props, 'export_route', '') or
                 _infer_export_route(tgt.get('gem2_mdl_path') if tgt else ''))
     if route == 'GOH':
+        # Same contract as run_full: a four-stage standard MMD source belongs
+        # on the animation-matching long-arm rest. Keeping align-only on the
+        # short rest would freeze geometry that the later export then has to
+        # rebuild anyway.
+        if _standard_mmd_route_source(src) is not None:
+            try:
+                src, tgt, mesh, root, swapped = (
+                    _ensure_bundled_target_variant(
+                        src, tgt, mesh, root, pmx_path=pmx_path,
+                        force_long=True))
+                if swapped:
+                    print('[0.5] standard-MMD source: switched to the '
+                          'long-arm GOH rest (animation-matching)')
+            except RuntimeError as exc:
+                print('[0.5] long-arm rest swap skipped:', exc)
         _assert_goh_source_target(src, tgt.get('gem2_mdl_path'))
+    goh_restore_original_target_rest(tgt)
     # GOH keeps the user-selected skeleton. CUSTOM/MOWAS2 already own theirs.
     # 旧场景兼容：PMX 管线始终使用历史 frame-0 显示约定；若场景曾被
     # 临时 human-normalized 版本污染，从保留的 raw MDL 元数据恢复。
@@ -10982,10 +17975,18 @@ def align_only(output_dir=None, ground_z=GROUND_Z, pmx_path=None):
         _ensure_legacy_frame0_rest(tgt)
     if mesh.get('mowas2_frozen'):
         if _align_options_changed(mesh, src):
-            if not pmx_path or not os.path.isfile(pmx_path):
+            if not pmx_path:
                 raise RuntimeError(_("mowas2.err.align_changed_requires_pmx"))
             print('[reimport] 冻结几何选项已修改, 重新导入并重新对齐')
-            src, mesh, root = _reimport_source(pmx_path, tgt)
+            # A committed plan-C target is the previous narrow result. Restore
+            # its original wide MDL rest before rebuilding a new ratio, so
+            # shoulder narrowing never compounds across UI changes.
+            goh_restore_original_target_rest(tgt)
+            src, mesh, root, ok = _maybe_reimport_source(
+                pmx_path, tgt, src, mesh, root)
+            if not ok:
+                print('[align] 已冻结，PMX 与当前源不一致，跳过重导')
+                return os.path.join(output_dir, 'mowas2', 'mowas2_aligned.blend')
         else:
             print('[align] 已冻结，跳过（直接执行步骤4 完整导出即可）')
             return os.path.join(output_dir, 'mowas2', 'mowas2_aligned.blend')
@@ -10993,78 +17994,20 @@ def align_only(output_dir=None, ground_z=GROUND_Z, pmx_path=None):
     print('GOH align-only (head/body/legs)')
     print('  src:', src.name, '| tgt:', tgt.name, '| mesh:', mesh.name)
 
-    # 1. rigids
-    def _collect(o):
-        out = []
-        for c in o.children:
-            out.extend(_collect(c))
-        out.append(o)
-        return out
-    removed = 0
-    for rn in ('rigidbodies', 'joints'):
-        r = bpy.data.objects.get(rn)
-        if r:
-            for o in _collect(r):
-                try:
-                    bpy.data.objects.remove(o, do_unlink=True)
-                    removed += 1
-                except Exception:
-                    pass
-    print('[1] rigids removed:', removed)
-
-    # 2. mirror
-    # 2026-08-17 晚: 标准 MMD 源跳过镜像判定 —— is_source_mirrored 用
-    # Eye_L.y vs 目标 foot1l.y 符号判左右, 该判据依赖"源导入朝向与 GEM2
-    # 目标一致"(KK 满足); 标准 MMD 导入朝向不同 (实测前鬼坊 Eye_L.y=-0.55
-    # vs foot1l.y=+2.17) → 误判镜像 → align_arms 交叉配对 → 手错位。
-    # 模之屋/崩3/原神模型左右正常 (Eye_L 与 Shoulder_L 同侧自洽), 直接
-    # mirrored=False; 确为镜像的 MMD 源可手动改本行。
-    mode = detect_source_mode(tgt=tgt, src=src)
-    if mode == 'mmd':
-        mirrored = False
-        print('[2] MMD 源 (%s): 跳过镜像判定, mirrored=False' % src.name)
-    else:
-        mirrored = is_source_mirrored(src, tgt)
-        print('[2] mirrored:', mirrored)
-
-    # 3. rigid fit + ground
-    align_rigid(src, tgt, mesh, root, mirrored, ground_z)
-    print('[3] rigid fit done')
-
-    # 3.2 方案 C (align_only): 窄肩对齐骨架，逻辑与 run_full 一致。
-    mesh['gem2_bind_target_name'] = tgt.name
-    if (_goh_shoulder_mode() == 'SKELETON'
-            and not mesh.get('mowas2_frozen')):
-        src_span = goh_measure_source_shoulder(src)
-        nc = goh_build_narrow_target_from_mdl(
-            tgt, src_span, ratio=_goh_shoulder_narrow_ratio(),
-            attach=_goh_shoulder_attach())
-        if nc.get('target') is not None:
-            tgt = nc['target']
-            print('[3.2] plan-C narrow target active (align-only):',
-                  tgt.name, '| bind-back:', mesh['gem2_bind_target_name'])
-        else:
-            print('[3.2] plan-C narrow target unavailable:',
-                  nc.get('reason', 'unknown'))
-
-    # 3.25 GOH v12: GFA 骨骼级躯干链对齐 (freeze 前, 网格随骨架形变)
-    #     全盘 GFA 思路: 骨架缩放/偏移 + 网格自动跟随 → 无顶点压缩/撕裂。
-    if _goh_hand_split():
-        n_gfa = goh_gfa_bone_align(src, tgt, mesh, source_mode=mode)
-        print('[3.25] GFA bone align moved:', n_gfa)
-
-    # 4. arms + hands (帧0 自适应: KK/T-pose 直接; MMD A-pose/垂手先抬臂)
-    pose, ang = align_arms_auto(src, tgt, mirrored, source_mode=mode)
-    print('[4] arms posed (pose=%s, %.1f°)' % (pose, ang))
-    print('[4.5] hands posed')
+    print('[1] rigids removed:', _cleanup_source_physics(src, mesh, root, tgt))
+    _isolate_source_mesh_data(mesh)
+    tgt, mode, mirrored = _align_source_pre_freeze(src, tgt, mesh, root, ground_z)
 
     # 5. freeze：把对齐后的网格固化（世界坐标写回），并打上「已对齐」标记。
     #    冻结后 mesh 脱离源骨架，后续 run_full 检测到 mowas2_frozen 会跳过对齐阶段，
     #    直接从绑定开始 —— 避免重复刚性拟合导致双重变换。
-    freeze_mesh(mesh)
-    neck_result = goh_scale_neck_follow_geometry(mesh, src)
-    if neck_result.get('changed'):
-        print('[5.06] neck/accessory follow:', neck_result['changed'])
+    freeze_aligned_mesh(mesh, src, tgt, mirrored, mode)
+    _goh_stamp_lower_body_policy(mesh, operation_scene)
+    goh_shape_standard_mmd_neck_profile(mesh, src, tgt)
+    if mode != 'kk':
+        neck_result = goh_scale_neck_follow_geometry(mesh, src)
+        if neck_result.get('changed'):
+            print('[5.06] neck/accessory follow:', neck_result['changed'])
     pupil_result = goh_fix_pupil_depth_geometry(mesh, src)
     if pupil_result.get('changed'):
         print('[5.07] pupil depth geometry:', pupil_result['changed'])
@@ -11072,6 +18015,10 @@ def align_only(output_dir=None, ground_z=GROUND_Z, pmx_path=None):
         mesh, src, tgt, mirrored=mirrored, source_mode=mode)
     if forearm_result.get('changed'):
         print('[5.1] MMD forearm/wrist geometry:', forearm_result['changed'])
+    elbow_share = goh_share_elbow_stretch_geometry(
+        mesh, src, tgt, mirrored=mirrored)
+    if elbow_share.get('changed'):
+        print('[5.12] elbow share toward GOH hand2:', elbow_share['changed'])
     upper_arm_result = goh_retarget_standard_mmd_upper_arm_geometry(
         mesh, src, tgt, mirrored=mirrored)
     if upper_arm_result.get('changed'):
@@ -11084,6 +18031,11 @@ def align_only(output_dir=None, ground_z=GROUND_Z, pmx_path=None):
         mesh, src, tgt, mirrored=mirrored)
     if body_result.get('changed'):
         print('[5.2] body curve / foot1 spacing:', body_result['changed'])
+    upper_xy_result = goh_adjust_upper_body_xy_thickness(
+        mesh, src, tgt, mirrored=mirrored)
+    if upper_xy_result.get('changed'):
+        print('[5.21] upper-body XY thickness:',
+              upper_xy_result['changed'])
     ankle_result = goh_smooth_ankle_junction(mesh, tgt, force=True)
     if ankle_result.get('changed'):
         print('[5.25] ankle junction:', ankle_result['changed'])
@@ -11091,46 +18043,45 @@ def align_only(output_dir=None, ground_z=GROUND_Z, pmx_path=None):
         mesh, src, tgt, mirrored=mirrored)
     if arm_inset_result.get('changed'):
         print('[5.3] rigid whole-arm inset:', arm_inset_result['changed'])
+    if detect_source_mode(src=src, tgt=tgt) == 'kk':
+        # After body sliders, before arm baseline: keep collar overlap stable
+        # on both align-only and full export, including later bound previews.
+        goh_scale_neck_follow_geometry(mesh, src)
     arm_thick_result = goh_adjust_arm_thickness_geometry(
         mesh, src, tgt, mirrored=mirrored)
     if arm_thick_result.get('changed'):
         print('[5.35] arm thickness:', arm_thick_result['changed'])
+    arm_straight = goh_straighten_upper_arm_geometry(
+        mesh, src, tgt, mirrored=mirrored)
+    if arm_straight.get('changed'):
+        print('[5.36] upper-arm axis straightened:', arm_straight['changed'])
     shoulder_inset_result = goh_adjust_shoulder_inset_geometry(
         mesh, src, tgt, mirrored=mirrored)
     if shoulder_inset_result.get('changed'):
         print('[5.4] clavicle/shoulder inset:',
               shoulder_inset_result['changed'])
+    shoulder_height_result = goh_adjust_shoulder_height_geometry(
+        mesh, src, tgt, mirrored=mirrored)
+    if shoulder_height_result.get('changed'):
+        print('[5.41] shoulder height to KK pad:',
+              shoulder_height_result['changed'])
     mesh['mowas2_frozen'] = True
     mesh['mowas2_mirrored'] = mirrored   # 复用首次判定的镜像方向，供绑定阶段换名
     mesh['mowas2_source_mode'] = mode
-    mesh['mowas2_shoulder_mode'] = _goh_shoulder_mode()
+    mesh['mowas2_shoulder_mode'] = _goh_shoulder_mode(operation_scene)
     mesh['mowas2_shoulder_narrow_ratio'] = float(
-        _goh_shoulder_narrow_ratio())
-    mesh['mowas2_shoulder_attach'] = str(_goh_shoulder_attach())
+        _goh_shoulder_narrow_ratio(operation_scene))
+    mesh['mowas2_shoulder_attach'] = str(_goh_shoulder_attach(operation_scene))
+    mesh['mowas2_shoulder_attach_version'] = NARROW_BLEND_ATTACH_VERSION
+    mesh['mowas2_mmd_hand_chain_version'] = MMD_HAND_CHAIN_UNSCALED_VERSION
+    mesh['mowas2_arm_bone_ends_version'] = GOH_ARM_BONE_ENDS_VERSION
     mesh['gem2_narrow_shoulder_mesh'] = bool(
-        _goh_shoulder_mode() == 'SKELETON')
+        _goh_shoulder_mode(operation_scene) == 'SKELETON')
     print('[5] frozen (aligned state saved)')
 
-    # 5.05 方案 C (align_only): 快照必须落回原动画骨架，否则 run_full 打开
-    #     快照时会把窄肩骨架当绑定目标（动画 rest 错）。
-    bind_name = mesh.get('gem2_bind_target_name')
-    if bind_name and bind_name != tgt.name:
-        restored = next((o for o in bpy.data.objects
-                         if o.type == 'ARMATURE' and o.name == bind_name),
-                        None)
-        if restored is not None:
-            print('[5.05] plan-C bind-back (align-only):', bind_name)
-            tgt = restored
-        else:
-            print('[5.05] plan-C warn: original target %r missing' % bind_name)
-        for narrow_obj in [o for o in bpy.data.objects
-                           if o.type == 'ARMATURE'
-                           and o.get('gem2_narrow_shoulder')]:
-            print('[5.05] plan-C removing narrow temp:', narrow_obj.name)
-            narrow_data = narrow_obj.data
-            bpy.data.objects.remove(narrow_obj, do_unlink=True)
-            if narrow_data.users == 0:
-                bpy.data.armatures.remove(narrow_data)
+    # 5.05 方案 C (align_only): 快照必须落回原动画骨架。标准 PMX 与 KK
+    #     一样只绑回、不提交窄肩 rest，预览肩宽才能和动画 rest 一致。
+    tgt = _plan_c_bind_back_to_original(mesh, tgt)
 
     # 保存对齐后快照（供用户检查效果）
     snap_dir = os.path.join(output_dir, 'mowas2')
@@ -11183,43 +18134,8 @@ def _validate_export_route_target(export_route, target_mdl):
 
 def _replace_direct_bone_volume_view(content, bone_name, ply_filename):
     """Replace the direct VolumeView on one named bone, ignoring descendants."""
-    from .mdl_io import find_named_bone_span
-
-    bone_start, bone_end = find_named_bone_span(content, bone_name)
-
-    view_pattern = re.compile(
-        r'\{\s*VolumeView\s+"(?P<filename>[^"]*)"\s*\}', re.IGNORECASE)
-    direct_matches = []
-    depth = 0
-    in_string = False
-    escaped = False
-    index = bone_start
-    while index <= bone_end:
-        char = content[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == '\\':
-                escaped = True
-            elif char == '"':
-                in_string = False
-            index += 1
-            continue
-        if char == '"':
-            in_string = True
-            index += 1
-            continue
-        if char == '{':
-            if depth == 1:
-                match = view_pattern.match(content, index)
-                if match is not None and match.end() <= bone_end + 1:
-                    direct_matches.append(match)
-                    index = match.end()
-                    continue
-            depth += 1
-        elif char == '}':
-            depth -= 1
-        index += 1
+    from .mdl_io import direct_volume_view_spans
+    _bone_start, _bone_end, direct_matches = direct_volume_view_spans(content, bone_name)
 
     if not direct_matches:
         raise RuntimeError(
@@ -11228,14 +18144,14 @@ def _replace_direct_bone_volume_view(content, bone_name, ply_filename):
     # The first direct view is the mesh parent's primary payload. Preserve any
     # additional user-authored views; exact exporter-owned splitNN views are
     # reconciled separately by entity basename before this replacement.
-    match = direct_matches[0]
-    start, end = match.span('filename')
+    start, end = direct_matches[0]['filename_span']
     return content[:start] + str(ply_filename) + content[end:]
 
 
 def _append_direct_bone_volume_view(content, bone_name, ply_filename):
     """Append one direct VolumeView to an existing animation bone."""
-    from .mdl_io import find_named_bone_span
+    from .mdl_io import find_named_bone_span, match_direct_volume_view
+    from .engine_text import code_mask
 
     filename = str(ply_filename)
     if not filename or any(char in filename for char in ('"', '\r', '\n')):
@@ -11245,36 +18161,23 @@ def _append_direct_bone_volume_view(content, bone_name, ply_filename):
 
     direct_views = 0
     first_direct_child = None
-    view_pattern = re.compile(
-        r'\{\s*VolumeView\s+"[^"]*"\s*\}', re.IGNORECASE)
     child_pattern = re.compile(
         r'\{\s*bone(?:\s+[A-Za-z_][A-Za-z0-9_]*)*\s+"',
         re.IGNORECASE)
     depth = 0
-    in_string = False
-    escaped = False
+    mask = code_mask(content)
     index = bone_start
     while index <= bone_end:
+        if not mask[index]:
+            index += 1
+            continue
         char = content[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == '\\':
-                escaped = True
-            elif char == '"':
-                in_string = False
-            index += 1
-            continue
-        if char == '"':
-            in_string = True
-            index += 1
-            continue
         if char == '{':
             if depth == 1:
-                match = view_pattern.match(content, index)
-                if match is not None and match.end() <= bone_end + 1:
+                match = match_direct_volume_view(content, index, bone_end)
+                if match is not None:
                     direct_views += 1
-                    index = match.end()
+                    index = match[1] + 1
                     continue
                 if (first_direct_child is None
                         and child_pattern.match(content, index) is not None):
@@ -11303,81 +18206,22 @@ def _append_direct_bone_volume_view(content, bone_name, ply_filename):
 
 
 def _direct_volume_view_matches(content, bone_name):
-    """Return one bone span and its direct VolumeView matches."""
-    from .mdl_io import find_named_bone_span
-
-    bone_start, bone_end = find_named_bone_span(content, bone_name)
-
-    view_pattern = re.compile(
-        r'\{\s*VolumeView\s+"(?P<filename>[^"]*)"\s*\}',
-        re.IGNORECASE)
-    direct_views = []
-    depth = 0
-    in_string = False
-    escaped = False
-    index = bone_start
-    while index <= bone_end:
-        char = content[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == '\\':
-                escaped = True
-            elif char == '"':
-                in_string = False
-            index += 1
-            continue
-        if char == '"':
-            in_string = True
-            index += 1
-            continue
-        if char == '{':
-            if depth == 1:
-                match = view_pattern.match(content, index)
-                if match is not None and match.end() <= bone_end + 1:
-                    direct_views.append(match)
-                    index = match.end()
-                    continue
-            depth += 1
-        elif char == '}':
-            depth -= 1
-        index += 1
-    return bone_start, bone_end, direct_views
+    """Use the same lossless render spans as the generic/native exporter."""
+    from .mdl_io import direct_volume_view_spans
+    return direct_volume_view_spans(content, bone_name)
 
 
 def _append_additional_direct_volume_view(content, bone_name, ply_filename):
     """Append another skinned PLY view to the existing mesh-parent bone."""
-    filename = str(ply_filename)
-    if not filename or any(char in filename for char in ('"', '\r', '\n')):
-        raise ValueError('Invalid split VolumeView filename: ' + filename)
-    _bone_start, _bone_end, direct_views = _direct_volume_view_matches(
-        content, bone_name)
-    if not direct_views:
-        raise RuntimeError(
-            'Expected a base VolumeView on MDL mesh parent %r, found none'
-            % bone_name)
-    if any(match.group('filename').casefold() == filename.casefold()
-           for match in direct_views):
-        raise RuntimeError('Split VolumeView already exists: ' + filename)
-
-    # Append after the current final direct view so split01..splitNN retain their
-    # deterministic file/draw order across repeated insertions.
-    anchor = direct_views[-1]
-    line_start = content.rfind('\n', 0, anchor.start()) + 1
-    indent = content[line_start:anchor.start()]
-    if indent.strip():
-        raise RuntimeError(
-            'Cannot determine mesh-parent VolumeView indentation: '
-            + str(bone_name))
-    newline = '\r\n' if '\r\n' in content else '\n'
-    insertion = newline + indent + '{VolumeView "' + filename + '"}'
-    return content[:anchor.end()] + insertion + content[anchor.end():]
+    from .mdl_io import append_direct_volume_view
+    return append_direct_volume_view(content, bone_name, ply_filename)
 
 
 def _append_skinned_split_carrier(content, mesh_parent_name, carrier_name,
                                    ply_filename):
     """Clone the main mesh-parent bone as a sibling skinned PLY carrier."""
     from .core import find_matching_brace
+    from .engine_text import live_matches, live_search
 
     source_name = str(mesh_parent_name)
     carrier_name = str(carrier_name)
@@ -11392,12 +18236,12 @@ def _append_skinned_split_carrier(content, mesh_parent_name, carrier_name,
             r'\{\s*bone(?:\s+[A-Za-z_][A-Za-z0-9_]*)*\s+"(?P<name>'
             + re.escape(name) + r')"', re.IGNORECASE)
 
-    source_matches = list(bone_header(source_name).finditer(content))
+    source_matches = live_matches(bone_header(source_name), content)
     if len(source_matches) != 1:
         raise RuntimeError(
             'Expected exactly one MDL mesh-parent bone %r, found %d'
             % (source_name, len(source_matches)))
-    if bone_header(carrier_name).search(content) is not None:
+    if live_search(bone_header(carrier_name), content) is not None:
         raise RuntimeError('MDL split carrier already exists: ' + carrier_name)
 
     source_match = source_matches[0]
@@ -11407,7 +18251,7 @@ def _append_skinned_split_carrier(content, mesh_parent_name, carrier_name,
         raise RuntimeError('Unbalanced MDL mesh-parent block: ' + source_name)
     source_block = content[source_start:source_end + 1]
     relative_header_end = source_match.end() - source_start
-    if re.search(
+    if live_search(
             r'\{\s*bone(?:\s+[A-Za-z_][A-Za-z0-9_]*)*\s+"',
             source_block[relative_header_end:], re.IGNORECASE):
         raise RuntimeError(
@@ -11435,6 +18279,8 @@ def _append_skinned_split_carrier(content, mesh_parent_name, carrier_name,
 def _strip_generated_split_carrier(content, mesh_parent_name):
     """Remove an exact carrier clone made by the auto-split exporter."""
     from .core import find_matching_brace
+    from .engine_text import live_matches, live_search
+    from .mdl_io import direct_volume_view_spans
 
     source_name = str(mesh_parent_name)
     carrier_name = source_name + '_split01'
@@ -11444,14 +18290,14 @@ def _strip_generated_split_carrier(content, mesh_parent_name):
             r'\{\s*bone(?:\s+[A-Za-z_][A-Za-z0-9_]*)*\s+"(?P<name>'
             + re.escape(name) + r')"', re.IGNORECASE)
 
-    carrier_matches = list(bone_header(carrier_name).finditer(content))
+    carrier_matches = live_matches(bone_header(carrier_name), content)
     if not carrier_matches:
         return content
     if len(carrier_matches) != 1:
         raise RuntimeError(
             'Expected at most one generated split carrier %r, found %d'
             % (carrier_name, len(carrier_matches)))
-    source_matches = list(bone_header(source_name).finditer(content))
+    source_matches = live_matches(bone_header(source_name), content)
     if len(source_matches) != 1:
         raise RuntimeError(
             'Cannot verify split carrier without one mesh-parent bone %r'
@@ -11473,23 +18319,22 @@ def _strip_generated_split_carrier(content, mesh_parent_name):
     nested_bone = re.compile(
         r'\{\s*bone(?:\s+[A-Za-z_][A-Za-z0-9_]*)*\s+"',
         re.IGNORECASE)
-    if (nested_bone.search(source_block[source_matches[0].end() - source_start:])
-            or nested_bone.search(
+    if (live_search(nested_bone, source_block[source_matches[0].end() - source_start:])
+            or live_search(nested_bone,
                 carrier_block[carrier_matches[0].end() - carrier_start:])):
         raise RuntimeError('Generated split carrier verification requires leaf bones')
 
-    view_pattern = re.compile(
-        r'(\{\s*VolumeView\s+")[^"]*("\s*\})', re.IGNORECASE)
-
     def normalize(block, name):
-        header = bone_header(name)
-        normalized, header_count = header.subn('{bone "__carrier__"', block,
-                                               count=1)
-        normalized, view_count = view_pattern.subn(
-            r'\1__view__.ply\2', normalized)
-        if header_count != 1 or view_count != 1:
+        headers = live_matches(bone_header(name), block)
+        _start, _end, views = direct_volume_view_spans(block, name)
+        if len(headers) != 1 or len(views) != 1:
             raise RuntimeError(
                 'Generated split carrier verification requires one direct view')
+        edits = [(headers[0].start(), headers[0].end(), '{bone "__carrier__"'),
+                 (*views[0]['filename_span'], '__view__.ply')]
+        normalized = block
+        for start, end, replacement in sorted(edits, reverse=True):
+            normalized = normalized[:start] + replacement + normalized[end:]
         return normalized
 
     if normalize(source_block, source_name) != normalize(carrier_block, carrier_name):
@@ -11511,23 +18356,31 @@ def _strip_generated_split_carrier(content, mesh_parent_name):
 
 def _strip_generated_direct_split_volume_view(
         content, mesh_parent_name, entity_name=None):
-    """Remove only this entity's generated direct split PLY views."""
+    """Remove generated splits of the output and replaced primary payload."""
     if not entity_name:
         return content
     _bone_start, _bone_end, direct_views = _direct_volume_view_matches(
         content, mesh_parent_name)
+    families = {str(entity_name)}
+    if direct_views and direct_views[0]['filename'].lower().endswith('.ply'):
+        # A previously exported human may provide this export's target rig.
+        # Its primary PLY is replaced below, so its matching generated splitNN
+        # siblings must leave with it even when the new entity has another name.
+        # Other direct attachments, LODs and child-bone views remain untouched.
+        families.add(direct_views[0]['filename'][:-4])
     split_pattern = re.compile(
-        re.escape(str(entity_name)) + r'_split\d+\.ply', re.IGNORECASE)
+        '(?:' + '|'.join(re.escape(name) for name in sorted(families))
+        + r')_split\d+\.ply', re.IGNORECASE)
     generated = [
-        match for match in direct_views
-        if split_pattern.fullmatch(match.group('filename'))
+        match for match in direct_views[1:]
+        if split_pattern.fullmatch(match['filename'])
     ]
     for match in reversed(generated):
-        line_start = content.rfind('\n', 0, match.start()) + 1
-        if content[line_start:match.start()].strip():
+        line_start = content.rfind('\n', 0, match['start']) + 1
+        if content[line_start:match['start']].strip():
             raise RuntimeError(
                 'Cannot determine generated direct split view indentation')
-        remove_end = match.end()
+        remove_end = match['end']
         if content.startswith('\r\n', remove_end):
             remove_end += 2
         elif content.startswith('\n', remove_end):
@@ -11572,6 +18425,73 @@ def _missing_export_artifact_in_exception(exc, out_sub):
     return None
 
 
+def _assert_standard_mmd_geometry_current(mesh, src=None, scene=None):
+    """Do not silently export a frozen pre-fix shoulder as a new result."""
+    scene = scene or _scene_for_objects(mesh, src)
+    _assert_goh_lower_body_current(mesh, scene)
+    if (_goh_shoulder_mode(scene) == 'SKELETON'
+            and int(mesh.get('mowas2_kk_collar_soften_version', 0)) > 0):
+        raise RuntimeError(
+            '当前窄肩模型仍含旧版 KK 领口软化权重，可能造成胸肩分界。'
+            '请从该模型自己的原 PMX 执行步骤3重新对齐。')
+    if not mesh.get('mowas2_frozen'):
+        return
+    mode = (detect_source_mode(src=src) if src is not None
+            else str(mesh.get('mowas2_source_mode', '')))
+    if mode == 'kk':
+        from .source_attachment_weights import kk_bone_identity_changes
+        if src is not None and kk_bone_identity_changes(src):
+            raise RuntimeError(
+                '当前冻结 KK 模型存在身体骨与配件骨重名，旧权重可能已合并错误。'
+                '请先保存手工修改，再执行步骤3，从原 PMX 重新对齐后导出。')
+        from . import goh_clothing_geometry
+        if (goh_clothing_geometry.enabled('kk', _goh_route_from_scene())
+                and int(mesh.get('mowas2_body_curve_version', 0))
+                    < goh_clothing_geometry.BODY_CURVE_VERSION):
+            raise RuntimeError(
+                '当前 KK 模型仍含旧版紧身衣下半身变形。'
+                '请从该模型的原 PMX 执行步骤3重新对齐，再完整导出。')
+        shoulder_weights = int(mesh.get('mowas2_standard_mmd_anim_weight_version', 0))
+        if (int(mesh.get('mowas2_kk_arm_deform_version', 0)) < KK_ARM_DEFORM_VERSION
+                or int(mesh.get('mowas2_kk_arm_pivot_bridge_version', 0)) > 0
+                or (0 < shoulder_weights < STANDARD_MMD_SHOULDER_ANIM_WEIGHT_VERSION)):
+            raise RuntimeError(
+                '当前 KK 模型仍使用旧版手臂/肩根处理。'
+                '请先保存手工修改，再从原 PMX 执行步骤3重新对齐，然后完整导出。')
+    if mode == 'mmd':
+        from .source_attachment_weights import needs_source_attachment_rebuild
+        source = src if src is not None else _standard_mmd_route_source()
+        if needs_source_attachment_rebuild(mesh, source):
+            raise RuntimeError(
+                '当前冻结模型使用旧版护膝/衣摆权重，辅助骨信息已被合并。'
+                '请先另存手工修改，再执行步骤3，从原 PMX 重新对齐后导出。')
+    stale = (int(mesh.get('mowas2_standard_mmd_deform_segments_version', 0))
+             != STANDARD_MMD_DEFORM_SEGMENTS_VERSION)
+    if mesh.get('mowas2_shoulder_mode') is not None:
+        stale = stale or (
+             str(mesh.get('mowas2_shoulder_mode')) != _goh_shoulder_mode(scene)
+             or str(mesh.get('mowas2_shoulder_attach', '')) != _goh_shoulder_attach(scene)
+            or abs(float(mesh.get('mowas2_shoulder_narrow_ratio', -1.0))
+                   - _goh_shoulder_narrow_ratio(scene)) > 1e-4)
+    if mode == 'mmd':
+        stale = stale or abs(float(mesh.get('mowas2_standard_source_shoulder_width', -1.0))
+                            - _standard_mmd_source_shoulder_width(scene)) > 1e-4
+        stale = stale or abs(float(mesh.get('mowas2_animation_shoulder_width', -1.0))
+                            - _goh_animation_shoulder_width(scene)) > 1e-4
+    if mode == 'mmd':
+        stale = stale or mesh.get('mowas2_standard_torso_pose_settings') != _standard_mmd_torso_pose_signature(scene)
+    if mode == 'mmd':
+        stale = stale or mesh.get('mowas2_neck_profile_settings') != _standard_mmd_neck_profile_signature()
+    if mode == 'mmd':
+        shoulder_weights = int(mesh.get('mowas2_standard_mmd_anim_weight_version', 0))
+        stale = stale or 0 < shoulder_weights < STANDARD_MMD_SHOULDER_SUPPORT_VERSION
+    if mode == 'mmd' and stale:
+        raise RuntimeError(
+            '标准 PMX 肩部/躯干的几何版本或参数与冻结结果不一致，已停止导出。'
+            '请先执行步骤3「摆好头身腿」，从原 PMX 重新对齐，再完整导出。'
+            '如有手工编辑，请先另存当前 blend。')
+
+
 def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
                      texture_format='TGA', nvtt_path=None, toon_shader=True,
                      export_route=None, auto_split_over_limit=False,
@@ -11590,6 +18510,8 @@ def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
     """
     if not output_dir:
         output_dir = OUT_DEFAULT
+    operation_scene = _scene_for_objects(mesh, tgt)
+    _assert_standard_mmd_geometry_current(mesh, scene=operation_scene)
     split_record_limit = int(split_record_limit)
     if split_record_limit < 3 or split_record_limit > GAME_VERTEX_LIMIT:
         raise ValueError('Split record limit must be between 3 and 65535')
@@ -11627,7 +18549,7 @@ def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
             semantic = mat.name
             mat['mowas2_material_semantic_name'] = semantic
         original_material_names[mat.as_pointer()] = str(semantic)
-    sanitize_materials()
+    sanitize_materials(mesh.data.materials)
     material_semantics = {
         mat.name: original_material_names.get(mat.as_pointer(), mat.name)
         for mat in mesh.data.materials if mat
@@ -11681,16 +18603,11 @@ def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
     if not mdl_src or not os.path.isfile(mdl_src):
         # GOH 版: 兜底用插件 samples 内的 GFA 长臂模板 (goh_skin_gfa.mdl,
         # 前臂/手与 GOH 动画一致); 若连它都没有则明确报错。
-        _plug = os.path.dirname(os.path.abspath(__file__))
         mdl_src = GOH_DEFAULT_MDL
         if not mdl_src or not os.path.isfile(mdl_src):
             raise RuntimeError(_("mowas2.err.target_mdl_missing"))
-    with open(mdl_src, 'rb') as f:
-        raw = f.read()
-    try:
-        mdl_content = raw.decode('gbk')
-    except UnicodeDecodeError:
-        mdl_content = raw.decode('utf-8', errors='replace')
+    from .mdl_resources import read_resource_document
+    mdl_content, mdl_encoding = read_resource_document(mdl_src)
     # Preserve the target MDL verbatim except for the exact mesh-parent view.
     # A global first-match regex can replace a rigid accessory or nested LODView
     # that happens to appear before the skinned human mesh.
@@ -11708,15 +18625,37 @@ def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
     # MMD 节点树常同时包含 diffuse/toon/sphere；必须选 Base Color 语义图，
     # 不能依赖 TEX_IMAGE 的迭代顺序。
     mat_diffuse = {}   # 材质名 -> diffuse 贴图名(去扩展名), 供 ply alpha_mats
+    mat_bump = {}
+    generated_bumps = {}
+    mat_specular = {}
+    normal_encodings_by_stem = {}
     material_names_by_diffuse = {}
+    hs2_cutout_stems = set()
+    source_opacity_by_stem = {}
+    source_opacity_materials = set()
     texture_stager = TextureStager(out_sub)
     missing_diffuse_fallbacks = []
+    bump_mats = _collect_pipeline_bump_materials(
+        mesh.data, hidden_mats, material_semantics, toon_shader=toon_shader)
+    if bump_mats and not _mesh_can_write_tangents(mesh.data):
+        bump_mats = set()
+    from .source_materials import prepare_source_normals
+    source_props = getattr(operation_scene, 'mowas2_props', None)
+    prepare_source_normals(
+        mesh, getattr(source_props, 'source_normal_encoding', 'auto'),
+        eligible_materials=bump_mats)
+    if bump_mats:
+        print('[bump] one-click branch:', sorted(bump_mats))
     for mat in mesh.data.materials:
         if not mat or mat.name in hidden_mats:
             continue
         try:
-            texture_ref, missing_diffuse = _stage_pipeline_diffuse(
-                texture_stager, mat)
+            if mesh.get('mowas2_source_mode') == 'hs2':
+                texture_ref, missing_diffuse = _stage_pipeline_diffuse(
+                    texture_stager, mat, source_alpha=True)
+            else:
+                texture_ref, missing_diffuse = _stage_pipeline_diffuse(
+                    texture_stager, mat)
         except Exception as exc:
             raise RuntimeError(
                 'Failed to stage diffuse texture for %s: %s' %
@@ -11727,14 +18666,47 @@ def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
                    if texture_ref is not None else mat.name)
         semantic_name = material_semantics.get(mat.name, mat.name)
         mat_diffuse[mat.name] = diffuse
+        if texture_ref and texture_ref.get('_gem2_source_opacity'):
+            source_opacity_by_stem[diffuse]=texture_ref['_gem2_source_opacity']
+            source_opacity_materials.add(mat.name)
+        if (mesh.get('mowas2_source_mode') == 'hs2'
+                and mat.get('gem2_hs2_alpha_coverage') == 'cutout'):
+            hs2_cutout_stems.add(diffuse)
         bucket = material_names_by_diffuse.setdefault(diffuse, [])
         bucket.append(semantic_name)
+        if mat.get('hs2_shadow_overlay') and mat.get('gem2_blend_mode') == 'blend':
+            bucket.append('eye_shadow')
+        wants_bump = mat.name in bump_mats
+        if wants_bump:
+            bump_ref = _stage_pipeline_role(
+                texture_stager, mat, 'bump', required=True)
+            spec_ref = _stage_pipeline_role(
+                texture_stager, mat, 'specular', required=False)
+            if bump_ref is not None:
+                mat_bump[mat.name] = bump_ref['stem']
+                if bump_ref.get('normal_confidence') == 'generated-placeholder':
+                    generated_bumps[mat.name] = bump_ref['stem']
+                roles = {str(value).casefold()
+                         for value in bump_ref.get('_gem2_roles', ())}
+                encoding = str(
+                    bump_ref.get('source_normal_encoding') or '').casefold()
+                if encoding == 'rgb-opengl' and roles == {'bump'}:
+                    normal_encodings_by_stem[bump_ref['stem']] = encoding
+                    normal_encodings_by_stem[
+                        bump_ref['stem'].casefold()] = encoding
+            if spec_ref is not None:
+                mat_specular[mat.name] = spec_ref['stem']
         with open(os.path.join(out_sub, mat.name + '.mtl'), 'w', encoding='utf-8') as f:
-            f.write('{material simple\n\t{diffuse "%s"}\n\t{blend none}\n}\n' % (diffuse,))
+            f.write(_format_pipeline_mtl(
+                diffuse, 'none',
+                bump=mat_bump.get(mat.name) if wants_bump else None,
+                specular=mat_specular.get(mat.name) if wants_bump else None))
 
     if missing_diffuse_fallbacks:
         print('[tex] legacy fallback for unavailable diffuse images:',
               missing_diffuse_fallbacks)
+    # Toon appearance conversion cannot promote native Simple geometry.
+    # Companion is a separate, explicitly selected post-processing stage.
     print('[8] exported ->', out_sub)
 
     # 8.5 用户可选内置 TGA 或外部 NVTT DDS；两者复用完全相同的 alpha
@@ -11747,21 +18719,50 @@ def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
                 out_sub, mode=mode, nvtt_path=nvtt_path,
                 toon_shader=toon_shader,
                 material_names_by_diffuse=material_names_by_diffuse,
-                alpha_by_diffuse=texture_alpha)
+                alpha_by_diffuse=texture_alpha,
+                normal_encodings_by_stem=normal_encodings_by_stem,
+                hs2_cutout_stems=hs2_cutout_stems,
+                source_opacity_by_stem=source_opacity_by_stem,
+                scene=operation_scene)
         else:
             plan = convert_textures_to_tga(
                 out_sub, mode=mode, toon_shader=toon_shader,
                 material_names_by_diffuse=material_names_by_diffuse,
-                alpha_by_diffuse=texture_alpha)
+                alpha_by_diffuse=texture_alpha,
+                normal_encodings_by_stem=normal_encodings_by_stem,
+                hs2_cutout_stems=hs2_cutout_stems,
+                source_opacity_by_stem=source_opacity_by_stem,
+                scene=operation_scene)
         print('[8.5] textures ->', texture_format, 'OK, plan:', len(plan),
               '| mode:', mode,
-              '| alpha:', 'test' if _goh_alpha_test_mode() else 'blend-aware')
+              '| alpha:', 'test' if _goh_alpha_test_mode(operation_scene)
+              else 'blend-aware')
     except Exception as exc:
         # The operator boundary prints the final traceback once. Keeping this
         # layer quiet also prevents a recovered export retry from looking fatal.
         raise RuntimeError(_(
             "mowas2.err.texture_export_failed", format=texture_format,
             error=exc)) from exc
+
+    # Native specular RGBA is data, never diffuse coverage. Add it after
+    # generic color/coverage conversion so alpha cleanup cannot erase gloss.
+    native_hs2_specular=set()
+    if mode == 'hs2':
+        from .hs2_native_surface import stage as stage_hs2_surface
+        for mat in mesh.data.materials:
+            if mat and mat.name in mat_bump:
+                try:
+                    if mat.get('gem2_nz_surface') == 'nz-ue3-pbr-1':
+                        from .nz_materials import stage_specular
+                        native_spec=stage_specular(texture_stager,mat,texture_format=texture_format)
+                    else:
+                        native_spec=stage_hs2_surface(texture_stager,mat,texture_format=texture_format)
+                except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                    print('[hs2-surface] native diffuse/normal retained; optional gloss skipped:', mat.name, exc)
+                    continue
+                if native_spec is not None:
+                    mat_specular[mat.name]=native_spec['stem']
+                    native_hs2_specular.add(mat.name)
 
     # 贴图按所有可见 consumer 的最强 alpha 需求编码，再按材质细分 render
     # mode。默认隐藏材质已从 consumer 集合移除，因此 Eyes+/eyeblend 可以
@@ -11775,28 +18776,43 @@ def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
         has_alpha = bool(texture_alpha.get(
             diffuse, texture_alpha.get(diffuse.casefold(), False)))
         blend = _material_alpha_mode(semantic_name, diffuse, texture_mode,
-                                     has_alpha=has_alpha)
+                                     has_alpha=has_alpha,
+                                     scene=operation_scene)
+        # HS2's proven shader coverage supersedes the legacy opaque-skin name
+        # rule. Its portable RGBA stores the real clothing-state body mask.
+        if mode == 'hs2':
+            hs2_mat = bpy.data.materials.get(material_name)
+            if hs2_mat and hs2_mat.get('gem2_hs2_alpha_coverage') == 'cutout':
+                blend = 'test'
+            elif material_name in source_opacity_materials:
+                blend = texture_mode
         material_plan[material_name] = blend
         path = os.path.join(out_sub, material_name + '.mtl')
-        if blend == 'test':
-            content = ('{material simple\n\t{diffuse "%s"}'
-                       '\n\t{alpharef 127}\n\t{blend test}'
-                       '\n\t{alphatocoverage}\n}\n' % diffuse)
-        else:
-            content = ('{material simple\n\t{diffuse "%s"}'
-                       '\n\t{blend %s}\n}\n' % (diffuse, blend))
+        content = _format_pipeline_mtl(
+            diffuse, blend,
+            bump=mat_bump.get(material_name) if material_name in bump_mats else None,
+            specular=mat_specular.get(material_name) if material_name in bump_mats else None)
+        if material_name in native_hs2_specular:
+            content=content.replace('{material bump\n','{material bump\n\t{full_specular}\n',1)
         with open(path, 'w', encoding='utf-8') as handle:
             handle.write(content)
     print('[8.55] material alpha plan:', sorted(material_plan.items()))
 
     if toon_shader:
         apply_toon_shader_conversion(
-            out_sub, material_semantics=material_semantics)
+            out_sub, material_semantics=material_semantics,
+            allowed_bump_materials=bump_mats,
+            preserved_alpha_materials=source_opacity_materials)
     else:
         print('[toon] disabled: keep material simple')
     _validate_eye_material_contract(
         out_sub, material_semantics, mat_diffuse, material_plan,
         two_sided_mats, hidden_mats)
+
+    from .source_materials import write_export_metadata
+    source_metadata = write_export_metadata(out_sub, mesh, mat_diffuse, generated_bumps)
+    if source_metadata:
+        print('[pmx-materials] wrote:', source_metadata)
 
     # PLY 写入: MESH_FLAG_ALPHA 与 mtl blend 同源 (plan)。
     # 2026-08-17 晚 (GOH 对照): 0x0002 只给 blend 半透明材质; test 镂空材质
@@ -11824,12 +18840,23 @@ def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
             except (AttributeError, RuntimeError, ReferenceError):
                 return value is mesh_data
 
+        from .sphere_uv import sphere_uv_layer
+        want_stride = ((GAME_SKIN_BUMP_STRIDE if bump_mats else GAME_SKIN_STRIDE)
+                       + (8 if sphere_uv_layer(mesh.data) is not None else 0))
+        hint_stride = None
+        if split_plan_hint and split_plan_hint.get('parts'):
+            hint_stride = split_plan_hint['parts'][0].get('stride')
         reusable_hint = bool(
             split_plan_hint and split_plan_hint.get('available')
             and split_plan_hint.get('record_limit') == split_record_limit
             and split_plan_hint.get('attachment_bone') == mesh_parent_name
+            and hint_stride == want_stride
             and all(_same_mesh_data(part.get('mesh'))
                     for part in split_plan_hint.get('parts', ())))
+        if (split_plan_hint and split_plan_hint.get('available')
+                and hint_stride != want_stride):
+            print('[auto-split] drop frozen plan: stride', hint_stride,
+                  '!=', want_stride)
         if reusable_hint:
             split_plan = split_plan_hint
             print('[auto-split] reusing frozen run_full plan:',
@@ -11838,7 +18865,8 @@ def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
             split_plan = _plan_game_auto_split(
                 mesh, tgt, skip_mats=hidden_mats, log=True,
                 mdl_content=mdl_content, entity_name=skin_name,
-                record_limit=split_record_limit)
+                record_limit=split_record_limit, toon_shader=toon_shader,
+                bump_mats=bump_mats)
         if split_plan['required'] and not split_plan['available']:
             raise RuntimeError(_(
                 "mowas2.err.auto_split_unavailable",
@@ -11862,13 +18890,15 @@ def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
                 part_path, mesh, tgt,
                 alpha_mats=alpha_mats,
                 two_sided_mats=two_sided_mats,
-                skip_mats=hidden_mats)
+                skip_mats=hidden_mats,
+                bump_mats=bump_mats)
         else:
             written = export_ply_game(
                 part_path, mesh, tgt,
                 alpha_mats=alpha_mats,
                 two_sided_mats=two_sided_mats,
-                prepared_data=payload)
+                prepared_data=payload,
+                bump_mats=bump_mats)
         _validate_exported_ply_contract(
             part_path, out_sub, hidden_mats, alpha_mats, two_sided_mats,
             material_semantics, mat_diffuse, written)
@@ -11892,7 +18922,7 @@ def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
         ])
 
     with open(os.path.join(out_sub, skin_name + '.mdl'), 'wb') as handle:
-        handle.write(mdl_content.encode('gbk', errors='replace'))
+        handle.write(mdl_content.encode(mdl_encoding))
 
     kept_split_paths = {
         os.path.normcase(os.path.abspath(os.path.join(out_sub, filename)))
@@ -11910,25 +18940,57 @@ def _export_all_once(mesh, tgt, output_dir=None, skin_name='skin',
                 "mowas2.err.cleanup_failed", path=stale_path,
                 error=exc)) from exc
 
+    if mesh.get('mowas2_source_mode') == 'hs2':
+        from .hs2_surface_preview import write as write_hs2_surface
+        try:
+            write_hs2_surface(out_sub, mesh, packed_normals={
+                name: stem for name, stem in mat_bump.items()
+                if normal_encodings_by_stem.get(stem) == 'rgb-opengl'})
+        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            print('[hs2-surface] native export retained; optional Blender surface skipped:', exc)
     print('=' * 60)
     return out_sub
 
 
+from .support_diagnostics import trace_operation as _trace_operation
+
+
+@_trace_operation('gem2.pmx_export_all')
+@_readable_mesh_export
 def export_all(mesh, tgt, output_dir=None, skin_name='skin',
                texture_format='TGA', nvtt_path=None, toon_shader=True,
                export_route=None, auto_split_over_limit=False,
                split_record_limit=GAME_VERTEX_LIMIT,
-               split_plan_hint=None):
-    """Build one complete entity in staging, then commit it with rollback."""
+               split_plan_hint=None, _summary=None):
+    """Stage one complete entity, then use the shared owned-asset transaction.
+
+    The historical pipeline manifest remains an audit, not deletion authority.
+    ``_summary`` optionally exposes retained-file warnings without changing the
+    public directory-string result or relying on active-scene/global state.
+    """
+    if _summary is not None and not isinstance(_summary, dict):
+        raise TypeError('Export summary must be a dictionary')
     root = os.path.abspath(output_dir or OUT_DEFAULT)
     validated_name = _validate_entity_name(skin_name)
     out_sub = _entity_output_dir(root, validated_name)
+    # The manifest audit is written after the staged export has completed.
+    # Resolve settings from the mesh/target owners here instead of relying on
+    # the active UI scene (which may be a different Blender scene in batch or
+    # multi-scene workflows).
+    operation_scene = _scene_for_objects(mesh, tgt)
     export_key = os.path.normcase(os.path.abspath(out_sub))
     if export_key in _ACTIVE_ENTITY_EXPORTS:
         raise RuntimeError(
             'Another export is already writing this entity directory: '
             + out_sub)
     _assert_output_does_not_delete_source_textures(out_sub, mesh)
+    from .export_orientation import inspect_orientation, messages, oriented_object
+    orientation = inspect_orientation(mesh, mesh.data)
+    orientation_rows = orientation.rows(mesh.name)
+    for message in messages(orientation_rows):
+        print('[export]', message)
+    if orientation.flipped or orientation.normals:
+        split_plan_hint = None
     os.makedirs(os.path.dirname(root), exist_ok=True)
     _ACTIVE_ENTITY_EXPORTS.add(export_key)
     try:
@@ -11938,59 +19000,85 @@ def export_all(mesh, tgt, output_dir=None, skin_name='skin',
                 dir=os.path.dirname(root))
             stage_sub = _entity_output_dir(stage_root, validated_name)
             try:
-                _export_all_once(
-                    mesh, tgt, output_dir=stage_root,
-                    skin_name=validated_name,
-                    texture_format=texture_format, nvtt_path=nvtt_path,
-                    toon_shader=toon_shader, export_route=export_route,
-                    auto_split_over_limit=auto_split_over_limit,
-                    split_record_limit=split_record_limit,
-                    split_plan_hint=split_plan_hint)
+                with oriented_object(mesh, orientation) as export_mesh, _preserve_export_material_state(export_mesh):
+                    _export_all_once(
+                        export_mesh, tgt, output_dir=stage_root,
+                        skin_name=validated_name,
+                        texture_format=texture_format, nvtt_path=nvtt_path,
+                        toon_shader=toon_shader, export_route=export_route,
+                        auto_split_over_limit=auto_split_over_limit,
+                        split_record_limit=split_record_limit,
+                        split_plan_hint=split_plan_hint)
 
                 manifest_name = '.gem2_export_manifest.json'
-                owned_before = set()
-                manifest_path = os.path.join(out_sub, manifest_name)
-                try:
-                    with open(manifest_path, 'r', encoding='utf-8') as handle:
-                        manifest_data = json.load(handle)
-                    if (not isinstance(manifest_data, dict)
-                            or manifest_data.get('version') != 1):
-                        raise ValueError('Unsupported GEM2 export manifest version')
-                    for relative in manifest_data.get('files', ()):
-                        if not isinstance(relative, str):
-                            continue
-                        normalized = os.path.normpath(relative)
-                        if (os.path.isabs(normalized)
-                                or normalized == os.pardir
-                                or normalized.startswith(os.pardir + os.sep)):
-                            continue
-                        owned_before.add(os.path.normcase(normalized))
-                except (OSError, TypeError, ValueError):
-                    owned_before.clear()
-
                 from .multipart_export import (
                     _commit_staged_files, _relative_files)
                 generated_files = _relative_files(stage_sub)
+                audit = None
+                if str(mesh.get('mowas2_source_mode', '')) == 'mmd':
+                    audit = {
+                        'source_pmx': _resolve_source_pmx_path(mesh),
+                        'pipeline_file': os.path.abspath(__file__),
+                        'pipeline_sha256': _route_target_sha256(__file__),
+                        'deform_segments_version': int(mesh.get(
+                            'mowas2_standard_mmd_deform_segments_version', 0)),
+                        'target_mdl': str(tgt.get('gem2_mdl_path', '')),
+                        'shoulder_mode': mesh.get('mowas2_shoulder_mode'),
+                        'shoulder_ratio': mesh.get('mowas2_shoulder_narrow_ratio'),
+                        'source_shoulder_width': mesh.get('mowas2_standard_source_shoulder_width'),
+                        'shoulder_policy': 'source_arm_mass_with_same_side_shoulder_clavicle',
+                        'shoulder_weight_version': int(mesh.get('mowas2_standard_mmd_anim_weight_version', 0)),
+                        'standard_torso_settings': _standard_mmd_torso_settings(
+                            operation_scene),
+                        'neck_profile_settings': _standard_mmd_neck_profile_settings(),
+                        'neck_profile_result': str(mesh.get('mowas2_neck_profile_details', '')),
+                        'artifact_sha256': {
+                            name: _route_target_sha256(os.path.join(stage_sub, name))
+                            for name in generated_files
+                            if name.lower().endswith(('.ply', '.mdl', '.def'))},
+                    }
+                from . import goh_hand_profile as hand_policy
+                hand_props = getattr(operation_scene, 'mowas2_props', None)
+                hand_effective = _goh_hand_profile(operation_scene)
+                hand_audit = {
+                    'route': str(export_route or getattr(hand_props, 'export_route', '')),
+                    'requested': str(getattr(hand_props, 'goh_hand_profile', 'LEGACY')),
+                    'effective': hand_effective,
+                    'frozen_profile': str(mesh.get(hand_policy.PROPERTY, '')),
+                    'matches_frozen': not hand_policy.needs_rebuild(mesh, hand_effective),
+                    'legacy_curl_enabled': _goh_finger_curl(operation_scene),
+                    'policy_version': hand_policy.VERSION,
+                }
                 with open(os.path.join(stage_sub, manifest_name), 'w',
                           encoding='utf-8') as handle:
-                    json.dump({'version': 1, 'files': generated_files}, handle,
+                    json.dump({'version': 1, 'files': generated_files,
+                               'hand_profile_audit': hand_audit,
+                               'standard_mmd_audit': audit}, handle,
                               ensure_ascii=True, indent=2)
                     handle.write('\n')
 
-                split_pattern = re.compile(
-                    re.escape(validated_name) + r'_split\d+\.ply$',
-                    re.IGNORECASE)
-
-                def stale_generated(relative):
-                    if os.path.dirname(relative):
-                        return (os.path.normcase(os.path.normpath(relative))
-                                in owned_before)
-                    filename = os.path.basename(relative)
-                    return (os.path.normcase(os.path.normpath(relative))
-                            in owned_before
-                            or split_pattern.fullmatch(filename) is not None)
-
-                _commit_staged_files(stage_sub, out_sub, stale_generated)
+                # Share ownership with ordinary/native export. Legacy
+                # filename-only records and matching split names cannot prove
+                # an old file is generated, unchanged or no longer referenced.
+                # Include the audit in the new hash record, preserving its
+                # existing fields and allowing safe cross-entry handoff.
+                from . import sidecar_files
+                from .export_files import path_identity
+                sidecar_files.write_metadata(stage_sub)
+                cleanup = sidecar_files.prepare_asset_commit(out_sub, stage_sub)
+                stale_owned = {path_identity(name) for name in cleanup['stale']}
+                _commit_staged_files(stage_sub, out_sub,
+                    lambda relative: path_identity(relative) in stale_owned)
+                if _summary is not None:
+                    if orientation_rows:
+                        _summary.setdefault('export_recovery', []).extend(orientation_rows)
+                    _summary.update(output_dir=out_sub,
+                                    generated_files=generated_files,
+                                    retained_output_files=cleanup['retained'])
+                if cleanup['retained']:
+                    print('[pmx-export] ' + _(
+                        'export_assets.retained_output_files',
+                        files=', '.join(cleanup['retained']))[:1024])
                 return out_sub
             except Exception as exc:
                 missing_path = _missing_export_artifact_in_exception(
@@ -12007,12 +19095,19 @@ def export_all(mesh, tgt, output_dir=None, skin_name='skin',
         _ACTIVE_ENTITY_EXPORTS.discard(export_key)
 
 
-def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
+def _close_fit_options(props):
+    from .close_fit import settings_from_props
+    return settings_from_props(props)
+
+
+@_transactional_pipeline_entry
+def _run_full_legacy(output_dir=None, ground_z=GROUND_Z, protect_face=True,
              protect_tight=True, enable_decimate=False, skin_name='skin',
              pmx_path=None, texture_format='TGA', nvtt_path=None,
              toon_shader=True, export_route=None,
              auto_split_over_limit=False,
-             split_record_limit=GAME_VERTEX_LIMIT):
+             split_record_limit=GAME_VERTEX_LIMIT,
+             close_fit=None, _summary=None):
     """完整移植 (对齐/绑定/减面可选/导出)。
 
     2026-08-17 晚: enable_decimate 默认 False —— 用户流程默认不减面
@@ -12030,21 +19125,34 @@ def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
     skin_name = _validate_entity_name(skin_name)
     os.makedirs(output_dir, exist_ok=True)
     src, tgt, mesh, root = resolve_scene()
+    operation_scene = _scene_for_objects(src, tgt, mesh)
     _assert_legacy_pmx_scene(mesh, tgt)
+    pmx_path = _resolve_source_pmx_path(mesh, src, pmx_path)
+    props = getattr(operation_scene, 'mowas2_props', None)
     target_mdl = str(tgt.get('gem2_mdl_path') or '')
+    _assert_standard_mmd_geometry_current(mesh, src, scene=operation_scene)
     effective_route = export_route or _infer_export_route(target_mdl)
-    props = getattr(bpy.context.scene, 'mowas2_props', None)
     if effective_route == 'GOH':
+        # A four-stage standard MMD source must land on the animation-matching
+        # long-arm rest. GOH .anm reproduces the forearm exactly on the long
+        # template (fore_ratio 1.0000) but stretches it 8-9% on the short one
+        # (1.0803 / 1.0914), which pushes the elbow off the modelled crease and
+        # reads as a bent upper arm with crushed ends. The helper only ever
+        # swaps the two BUNDLED rests; a custom MDL is left untouched.
+        if _standard_mmd_route_source(src) is not None:
+            try:
+                src, tgt, mesh, root, swapped = (
+                    _ensure_bundled_target_variant(
+                        src, tgt, mesh, root, pmx_path=pmx_path,
+                        force_long=True, allow_frozen_rebuild=False))
+                if swapped:
+                    target_mdl = str(tgt.get('gem2_mdl_path') or '')
+                    print('[0.5] standard-MMD source: switched to the '
+                          'long-arm GOH rest (animation-matching)')
+            except RuntimeError as exc:
+                # Frozen snapshot without a readable PMX cannot be rebuilt.
+                print('[0.5] long-arm rest swap skipped:', exc)
         _assert_goh_source_target(src, tgt.get('gem2_mdl_path'))
-    elif effective_route == 'MOWAS2' and props is not None:
-        # MOWAS2 owns a separate explicit skeleton contract; never pass it
-        # through the GOH short/long selector.
-        _mowas2_settings_restore_depth += 1
-        try:
-            props.goh_gfa_longarm = False
-            props.toon_shader = False
-        finally:
-            _mowas2_settings_restore_depth -= 1
     # CUSTOM likewise preserves the explicitly selected target verbatim.
     target_mdl = str(tgt.get('gem2_mdl_path') or '')
     effective_route = _validate_export_route_target(effective_route, target_mdl)
@@ -12053,6 +19161,7 @@ def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
         and effective_route in {'GOH', 'MOWAS2', 'CUSTOM'})
     if effective_route == 'MOWAS2':
         toon_shader = False
+    goh_restore_original_target_rest(tgt)
     # 旧场景兼容：PMX 管线始终使用历史 frame-0 显示约定；若场景曾被
     # 临时 human-normalized 版本污染，从保留的 raw MDL 元数据恢复。
     if tgt is not None:
@@ -12060,112 +19169,47 @@ def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
     print('=' * 60)
     print('GOH PMX→GEM2 pipeline v2 (compact PLY, optional safe split)')
     print('  src:', src.name, '| tgt:', tgt.name, '| mesh:', mesh.name)
+    print('  pmx:', pmx_path or '(none)')
 
     # 状态检测: mesh 是否已冻结 (freeze_mesh 后无 ARMATURE modifier / 已绑到 tgt)
     already_frozen = mesh.get('mowas2_frozen') or (
         not any(m.type == 'ARMATURE' for m in mesh.modifiers)
         and mesh.parent == tgt)
-    # 冻结后修改脚部、肩宽、头颈或已应用的瞳孔选项，必须重新导入对齐，
-    # 否则 UI 接受了新值但 frozen 几何不会恢复/更新。
+    # 冻结后修改脚部、肩宽、头颈或瞳孔选项，原本会在这里回 PMX 重新导入并重
+    # 对齐（即"导出自动替换"：覆盖手工调好的模型，并重跑所有手臂通道导致
+    # 手套脱节/手臂扭曲）。2026-09-19 起导出不再自动重导——当前场景的冻结
+    # 网格原样导出；若确实改了几何选项，请先手动跑对齐算子再导出。
     if already_frozen and _align_options_changed(mesh, src):
-        if not pmx_path or not os.path.isfile(pmx_path):
-            raise RuntimeError(_("mowas2.err.align_changed_requires_pmx"))
-        print('[reimport] 冻结几何选项已修改, 重新导入并重新对齐')
-        src, mesh, root = _reimport_source(pmx_path, tgt)
-        already_frozen = False
+        print('[export] 选项标记与冻结网格不一致，但导出不再自动重导；'
+              '当前冻结网格原样导出（如需应用改动请先手动对齐）')
     print('[pre] already_frozen:', already_frozen)
 
     if not already_frozen:
-        # 0. snapshot
-        snap = os.path.join(output_dir, 'mowas2_auto_backup.blend')
-        try:
-            bpy.ops.wm.save_as_mainfile(filepath=snap, copy=True)
-            print('[0] snapshot:', snap)
-        except Exception as e:
-            print('[0] snapshot skipped:', e)
+        # 0. snapshot: the entry-point transaction already captured the
+        # pre-route scene.  Do not overwrite it here after target-variant
+        # selection has had a chance to replace the animation rest.
+        snap = _pipeline_snapshot_path(output_dir, '_run_full_legacy')
+        print('[0] snapshot:', snap)
 
-        # 1. rigids
-        def _collect(o):
-            out = []
-            for c in o.children:
-                out.extend(_collect(c))
-            out.append(o)
-            return out
-        removed = 0
-        for rn in ('rigidbodies', 'joints'):
-            r = bpy.data.objects.get(rn)
-            if r:
-                for o in _collect(r):
-                    try:
-                        bpy.data.objects.remove(o, do_unlink=True)
-                        removed += 1
-                    except Exception:
-                        pass
-        print('[1] rigids removed:', removed)
-
-        # 1.5 清理: 删除与 mesh 共享 data 的重复对象。
-        #     KK 类模型 mmd_tools 导入可能产生 100+ 个共享同一 mesh data 的对象
-        #     (千咲 users=149)。Shape Key 不能在这里提前清除：freeze_mesh 会先
-        #     读取 evaluated 顶点再清键，从而烘焙当前眼部/表情形态。
-        for o in list(bpy.data.objects):
-            if o is mesh and o.type == 'MESH':
-                continue
-            if o.type == 'MESH' and o.data == mesh.data:
-                bpy.data.objects.remove(o, do_unlink=True)
-        print('[1.5] mesh data users after cleanup:', mesh.data.users)
-
-        # 2. mirror detect (标准 MMD 源跳过: 见 align_only 注释)
-        mode = detect_source_mode(tgt=tgt, src=src)
-        if mode == 'mmd':
-            mirrored = False
-            print('[2] MMD 源 (%s): 跳过镜像判定, mirrored=False' % src.name)
-        else:
-            mirrored = is_source_mirrored(src, tgt)
-            print('[2] mirrored:', mirrored)
-
-        # 3. Umeyama rigid fit + ground
-        align_rigid(src, tgt, mesh, root, mirrored, ground_z)
-        print('[3] rigid fit done')
-
-        # 3.2 方案 C: 窄肩对齐骨架 (SKELETON 模式)
-        #     用源骨骼实测肩宽生成一份只改 clavicle/hand1 rest 横向坐标的
-        #     窄肩目标，替换局部 tgt 供后续 GFA/手臂/冻结对齐使用；原骨架名
-        #     记入 mesh 属性，冻结后换回绑定/导出（动画 rest 保持原版）。
-        shoulder_mode = _goh_shoulder_mode()
-        mesh['gem2_bind_target_name'] = tgt.name
-        if shoulder_mode == 'SKELETON' and not mesh.get('mowas2_frozen'):
-            src_span = goh_measure_source_shoulder(src)
-            nc = goh_build_narrow_target_from_mdl(
-                tgt, src_span, ratio=_goh_shoulder_narrow_ratio(),
-                attach=_goh_shoulder_attach())
-            if nc.get('target') is not None:
-                tgt = nc['target']
-                print('[3.2] plan-C narrow target active:',
-                      tgt.name, '| bind-back:', mesh['gem2_bind_target_name'])
-            else:
-                print('[3.2] plan-C narrow target unavailable:',
-                      nc.get('reason', 'unknown'))
-
-        # 3.25 GOH v12: GFA 骨骼级躯干链对齐 (freeze 前, 网格随骨架形变)
-        #     全盘 GFA 思路: 骨架缩放/偏移 + 网格自动跟随 → 无顶点压缩/撕裂。
-        if _goh_hand_split():
-            n_gfa = goh_gfa_bone_align(src, tgt, mesh, source_mode=mode)
-            print('[3.25] GFA bone align moved:', n_gfa)
-
-        # 4. arm pose (T-pose -> down)
-        # 2026-08-17 晚: 帧0 分支 —— 标准 MMD (A-pose/垂手) 先抬到 T-pose
-        # 再走现有 align_arms, 避免非 T-pose 起始导致手陷身体/手扭。
-        # (与步骤3 align_only 共用 align_arms_auto)
-        pose, ang = align_arms_auto(src, tgt, mirrored, source_mode=mode)
-        print('[4] arms posed (pose=%s, %.1f°)' % (pose, ang))
-        print('[4.5] hands posed')
+        print('[1] rigids removed:', _cleanup_source_physics(src, mesh, root, tgt))
+        # Same-data duplicate cleanup must not affect other models/scenes.
+        # Preserve evaluated expressions until freeze_mesh consumes them.
+        _cleanup_source_mesh_instances(src, mesh, root, tgt)
+        tgt, mode, mirrored = _align_source_pre_freeze(
+            src, tgt, mesh, root, ground_z)
 
         # 5. freeze
-        freeze_mesh(mesh)
+        freeze_aligned_mesh(mesh, src, tgt, mirrored, mode)
+        _goh_stamp_lower_body_policy(mesh, operation_scene)
+        goh_shape_standard_mmd_neck_profile(mesh, src, tgt)
         forearm_result = goh_retarget_mmd_forearm_geometry(
             mesh, src, tgt, mirrored=mirrored, source_mode=mode)
         if forearm_result.get('changed'):
             print('[5.1] MMD forearm/wrist geometry:', forearm_result['changed'])
+        elbow_share = goh_share_elbow_stretch_geometry(
+            mesh, src, tgt, mirrored=mirrored)
+        if elbow_share.get('changed'):
+            print('[5.12] elbow share toward GOH hand2:', elbow_share['changed'])
         upper_arm_result = goh_retarget_standard_mmd_upper_arm_geometry(
             mesh, src, tgt, mirrored=mirrored)
         if upper_arm_result.get('changed'):
@@ -12177,38 +19221,21 @@ def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
         mesh['mowas2_frozen'] = True
         mesh['mowas2_mirrored'] = mirrored
         mesh['mowas2_source_mode'] = mode
-        mesh['mowas2_shoulder_mode'] = _goh_shoulder_mode()
+        mesh['mowas2_shoulder_mode'] = _goh_shoulder_mode(operation_scene)
         mesh['mowas2_shoulder_narrow_ratio'] = float(
-            _goh_shoulder_narrow_ratio())
-        mesh['mowas2_shoulder_attach'] = str(_goh_shoulder_attach())
+            _goh_shoulder_narrow_ratio(operation_scene))
+        mesh['mowas2_shoulder_attach'] = str(
+            _goh_shoulder_attach(operation_scene))
+        mesh['mowas2_shoulder_attach_version'] = NARROW_BLEND_ATTACH_VERSION
+        mesh['mowas2_mmd_hand_chain_version'] = MMD_HAND_CHAIN_UNSCALED_VERSION
+        mesh['mowas2_arm_bone_ends_version'] = GOH_ARM_BONE_ENDS_VERSION
         mesh['gem2_narrow_shoulder_mesh'] = bool(
-            _goh_shoulder_mode() == 'SKELETON')
+            _goh_shoulder_mode(operation_scene) == 'SKELETON')
         print('[5] frozen')
 
         # 5.05 方案 C: 冻结网格已固化窄肩形状，换回原动画骨架供绑定/导出。
-        #     rest 与动画匹配骨架逐骨一致 → 动画零影响；自由窄肩 clone 后
-        #     若原骨架已被替换，恢复引用并清理窄肩临时骨架。
-        bind_name = mesh.get('gem2_bind_target_name')
-        if bind_name and bind_name != tgt.name:
-            restored = next((o for o in bpy.data.objects
-                             if o.type == 'ARMATURE' and o.name == bind_name),
-                            None)
-            if restored is not None:
-                print('[5.05] plan-C bind-back to original target:', bind_name)
-                tgt = restored
-            else:
-                print('[5.05] plan-C warn: original target %r missing'
-                      % bind_name)
-            # 清理窄肩临时骨架（带 gem2_narrow_shoulder 标记），避免
-            # resolve_scene / 导出误选它作为目标骨架。
-            for narrow_obj in [o for o in bpy.data.objects
-                               if o.type == 'ARMATURE'
-                               and o.get('gem2_narrow_shoulder')]:
-                print('[5.05] plan-C removing narrow temp:', narrow_obj.name)
-                narrow_data = narrow_obj.data
-                bpy.data.objects.remove(narrow_obj, do_unlink=True)
-                if narrow_data.users == 0:
-                    bpy.data.armatures.remove(narrow_data)
+        #     rest 与动画匹配骨架逐骨一致 → 预览肩宽 = 动画肩宽。
+        tgt = _plan_c_bind_back_to_original(mesh, tgt)
 
     else:
         # 复用首次对齐判定的镜像方向（冻结时已写入 mesh 属性）
@@ -12221,6 +19248,11 @@ def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
         mesh, src, tgt, mirrored=mirrored)
     if body_result.get('changed'):
         print('[5.2] body curve / foot1 spacing:', body_result['changed'])
+    upper_xy_result = goh_adjust_upper_body_xy_thickness(
+        mesh, src, tgt, mirrored=mirrored)
+    if upper_xy_result.get('changed'):
+        print('[5.21] upper-body XY thickness:',
+              upper_xy_result['changed'])
     ankle_result = goh_smooth_ankle_junction(mesh, tgt, force=True)
     if ankle_result.get('changed'):
         print('[5.25] ankle junction:', ankle_result['changed'])
@@ -12228,15 +19260,32 @@ def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
         mesh, src, tgt, mirrored=mirrored)
     if arm_inset_result.get('changed'):
         print('[5.3] rigid whole-arm inset:', arm_inset_result['changed'])
+    elbow_share = goh_share_elbow_stretch_geometry(
+        mesh, src, tgt, mirrored=mirrored)
+    if elbow_share.get('changed'):
+        print('[5.12] elbow share toward GOH hand2:', elbow_share['changed'])
+    if detect_source_mode(src=src, tgt=tgt) == 'kk':
+        # After body sliders, before arm baseline: keep collar overlap stable
+        # on both align-only and full export, including later bound previews.
+        goh_scale_neck_follow_geometry(mesh, src)
     arm_thick_result = goh_adjust_arm_thickness_geometry(
         mesh, src, tgt, mirrored=mirrored)
     if arm_thick_result.get('changed'):
         print('[5.35] arm thickness:', arm_thick_result['changed'])
+    arm_straight = goh_straighten_upper_arm_geometry(
+        mesh, src, tgt, mirrored=mirrored)
+    if arm_straight.get('changed'):
+        print('[5.36] upper-arm axis straightened:', arm_straight['changed'])
     shoulder_inset_result = goh_adjust_shoulder_inset_geometry(
         mesh, src, tgt, mirrored=mirrored)
     if shoulder_inset_result.get('changed'):
         print('[5.4] clavicle/shoulder inset:',
               shoulder_inset_result['changed'])
+    shoulder_height_result = goh_adjust_shoulder_height_geometry(
+        mesh, src, tgt, mirrored=mirrored)
+    if shoulder_height_result.get('changed'):
+        print('[5.41] shoulder height to KK pad:',
+              shoulder_height_result['changed'])
     neck_result = goh_scale_neck_follow_geometry(mesh, src)
     if neck_result.get('changed'):
         print('[5.06] neck/accessory follow:', neck_result['changed'])
@@ -12265,7 +19314,25 @@ def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
                     'mowas2_wrist_geometry_count',
                     'mowas2_wrist_geometry_delta',
                     'mowas2_wrist_stitch_version',
-                    'mowas2_wrist_stitch_count'):
+                    'mowas2_wrist_stitch_count',
+                    'mowas2_arm_shoulder_deform_version',
+                    'mowas2_arm_shoulder_deform_details',
+                    'mowas2_narrow_pivot_fit_version',
+                    'mowas2_narrow_pivot_fit_details',
+                    'mowas2_shoulder_girdle_smooth_version',
+                     'mowas2_shoulder_girdle_smooth_signature',
+                    'mowas2_shoulder_girdle_smooth_details',
+                    'mowas2_shoulder_blade_guard_version',
+                     'mowas2_shoulder_blade_guard_signature',
+                    'mowas2_shoulder_blade_guard_details',
+                     'mowas2_shoulder_tip_tuck_version',
+                     'mowas2_shoulder_tip_tuck_signature',
+                     'mowas2_shoulder_tip_tuck_details',
+                     'mowas2_shoulder_round_version',
+                     'mowas2_shoulder_round_signature',
+                     'mowas2_shoulder_round_details',
+                    'mowas2_elbow_crease_brace_version',
+                    'mowas2_elbow_crease_brace_details'):
             if key in mesh:
                 del mesh[key]
         bind_and_transfer(mesh, tgt, mirrored)
@@ -12274,20 +19341,98 @@ def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
     anim_shoulder_result = goh_reweight_standard_mmd_narrow_shoulder(
         mesh, src, tgt, mirrored=mirrored)
     if anim_shoulder_result.get('changed'):
-        print('[6.1] standard-MMD animated narrow shoulder:',
+        print('[6.1] PMX animated shoulder:',
               anim_shoulder_result['changed'])
-    # Elbow-weight recenter (v1–v3) is withdrawn for A/B: it cut a
-    # triangular crease from mid-upper-arm to the GOH elbow. Keep the
-    # helper for diagnostics; production uses the original transferred
-    # hand1/hand2 mix from 2026-09-08 morning.
-    print('[6.2] standard-MMD elbow pivot weights: skipped (legacy mix)')
-    if str(mesh.get('mowas2_source_mode', '')) == 'kk' or (
-            src is not None and src.type == 'ARMATURE' and (
-                sum(1 for bone in src.data.bones
-                    if bone.name.casefold().startswith('cf_')) >= 6)):
+    # [6.12] chest/arm weight peel DISABLED 2026-09-19: CONFIRMED CULPRIT for the
+    # shoulder/blade/back motion (user isolation test). My addition, not in the
+    # old workshop version. Left disabled.
+    chest_peel = {'changed': 0, 'skipped': 'disabled 2026-09-19'}
+    if chest_peel.get('changed'):
+        print('[6.12] chest/arm weight peel:', chest_peel['changed'])
+    # [6.122] shoulder-blade guard -- RE-ENABLED 2026-09-19 for final
+    # confirmation (chest peel confirmed culprit; now verifying blade guard is
+    # clean). The v23 influence gate that regressed width is gone (old KK branch
+    # restored), so no width regression from this path.
+    standard_mmd = str(mesh.get('mowas2_source_mode', '')) == 'mmd'
+    continuous_arms = str(mesh.get('mowas2_source_mode', '')) in {'mmd', 'kk'}
+    # Both routes keep source arm response after continuous segment freezing.
+    # Legacy cap/elbow rewrites must not overwrite the shared shoulder pass.
+    blade = ({'changed': 0} if continuous_arms else
+             goh_protect_shoulder_blade_weights(mesh, tgt, mirrored=mirrored))
+    if blade.get('changed'):
+        print('[6.122] shoulder-blade guard:', blade['changed'])
+    # [6.13] elbow hand1/hand2 blend -- RE-ENABLED 2026-09-19 per user: elbow
+    # is separate from shoulder/blade drag, user wants the elbow mix kept.
+    elbow_w = ({'changed': 0} if continuous_arms else
+               goh_blend_elbow_joint_weights(mesh, tgt, mirrored=mirrored))
+    if elbow_w.get('changed'):
+        print('[6.13] elbow hand1/hand2 blend:', elbow_w['changed'])
+    # [6.135] elbow crease brace -- RE-ENABLED 2026-09-19 per user: elbow
+    # crease fix, does not affect shoulder/blade drag; user will redo shoulder
+    # later so leaving this elbow fix in place.
+    elbow_brace = ({'changed': 0} if continuous_arms else
+                   goh_brace_elbow_crease_weights(mesh, tgt, mirrored=mirrored))
+    if elbow_brace.get('changed'):
+        print('[6.135] elbow crease brace:', elbow_brace['changed'])
+    # [6.14] shoulder girdle weight smooth -- RE-ENABLED 2026-09-19 per user
+    # (final shoulder-function check; user expects it clean). My addition, not
+    # in old workshop version; round-2 flagged it may spread hand1 toward the
+    # blade, so watch the shoulder/blade/back motion in-game.
+    # [6.14] DISABLED: 任何权重平滑都会带来贴图问题 → girdle 拉普拉斯平滑关闭。
+    # 函数体保留供诊断；打上 marker 防止 _align_options_changed 反复重建。
+    mesh['mowas2_shoulder_girdle_smooth_version'] = SHOULDER_GIRDLE_SMOOTH_VERSION
+    mesh['mowas2_shoulder_girdle_smooth_signature'] = _shoulder_pass_signature(
+        'girdle_smooth', operation_scene)
+    print('[6.14] shoulder girdle weight smooth: DISABLED (smoothing -> texture '
+          'artefacts)')
+    # [6.145] shoulder-tip tuck -- pull the deltoid apex inward + slightly down
+    # by shifting a tunable fraction of clavicle weight onto hand1 (upper arm,
+    # inferior-medial to the acromion).  My addition, not in the old workshop
+    # version; preserves {clavicle, hand1, hand2} mass per vertex, keeps a
+    # clavicle residue, so the shoulder line still reads and the tip still
+    # follows the arm.  Watch the apex in-game: if it dips too low, lower
+    # SHOULDER_TIP_TUCK_AMOUNT / H2_SHARE; if not enough, raise AMOUNT.
+    tip_tuck = ({'changed': 0} if continuous_arms else
+                goh_tuck_shoulder_tip_inward_down(mesh, tgt, mirrored=mirrored))
+    if tip_tuck.get('changed'):
+        print('[6.145] shoulder-tip tuck inward/down:', tip_tuck['changed'])
+    # [6.146] shoulder deltoid round -- the girdle only relaxes the seam, so a
+    # clavicle-dominant cap / hand1-dominant shaft can still read flat/boxy.
+    # Smooth the whole triad cap field with a wide, cap-centred falloff (no
+    # seam mask) to round the outward silhouette -- the "old round shoulder".
+    # Runs last so it rounds whatever blade guard / tip tuck left behind.
+    # Mass on {clavicle, hand1, hand2} preserved; ik_updown/body untouched;
+    # no vertex moves.  Strength / passes are panel-tunable (0 = off).
+    round_res = ({'changed': 0} if continuous_arms else
+                 goh_round_shoulder_deltoid_weights(mesh, tgt, mirrored=mirrored))
+    if continuous_arms:
+        print('[6.12-6.146] retain source shoulder/elbow weights; '
+              'legacy arm post-processing skipped')
+    if round_res.get('changed'):
+        print('[6.146] shoulder deltoid round:', round_res['changed'])
+    if standard_mmd:
+        goh_bridge_standard_mmd_neck_weights(mesh, src, tgt)
+    # 6.15 plan-C pivot fit is WITHDRAWN: it fitted the skin to the frozen
+    # joint, which BVH ray tests show sits OUTSIDE the shoulder-cap shell
+    # (signed normal +0.218 left), so the cap rotated about a point outside the
+    # body. The vanilla hand1 rest is the one inside the shell (-0.098 left).
+    print('[6.15] plan-C shoulder pivot fit: skipped (withdrawn)')
+    # 6.2 deform-weight rewrite (v1) is withdrawn: peeling ik_updown onto
+    # clavicle/hand1 pulled chest with the arm, and rewriting the hand1/hand2
+    # mix along the GOH shaft made the upper-arm bend worse. Keep the helper
+    # for diagnostics only.
+    print('[6.2] arm/shoulder deform weights: skipped (v1 withdrawn)')
+    if (_goh_kk_collar_soften_enabled(operation_scene)
+            and (str(mesh.get('mowas2_source_mode', '')) == 'kk' or (
+                src is not None and src.type == 'ARMATURE' and (
+                    sum(1 for bone in src.data.bones
+                        if bone.name.casefold().startswith('cf_')) >= 6)))):
         collar_result = goh_soften_kk_collar_weights(mesh, src, tgt)
         if collar_result.get('changed'):
             print('[6.25] KK collar soften:', collar_result['changed'])
+    elif (str(mesh.get('mowas2_source_mode', '')) == 'kk'
+          and not _goh_kk_collar_soften_enabled(operation_scene)):
+        print('[6.25] KK collar soften: DISABLED for narrow SKELETON')
     # 6.4 方案 C 专用：**冻结手链保持原样**（freeze 时源手链已按窄骨架对齐、
     #     本身就是完整垂直线条）。recover_wrist_anchor 会把整个手链按
     #     「源腕→目标腕」统一 delta 拉回原骨架宽位，破坏窄肩连贯并形成
@@ -12305,6 +19450,10 @@ def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
     wrist_weights_cleaned = goh_stitch_wrist_to_handrot(mesh, tgt)
     if wrist_weights_cleaned:
         print('[6.5] legacy wrist weights restored:', wrist_weights_cleaned)
+    if close_fit and close_fit.get('enabled'):
+        from .close_fit import apply as apply_close_fit
+        close_fit_report = apply_close_fit(mesh, close_fit)
+        print('[6.6] close-fit overlay:', close_fit_report)
 
     # 7. 自动拆分优先于减面。规划器冻结最终记录后只重映射各 PLY 的
     # 局部 u16 索引；GOH/MOWAS2/CUSTOM 均保留多骨、双权重与跨文件材质。
@@ -12319,7 +19468,8 @@ def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
     if multipart_enabled:
         split_preview = _plan_game_auto_split(
             mesh, tgt, skip_mats=preview_hidden_mats, log=True,
-            entity_name=skin_name, record_limit=split_record_limit)
+            entity_name=skin_name, record_limit=split_record_limit,
+            toon_shader=toon_shader)
     split_will_handle_limit = bool(
         split_preview and split_preview['required']
         and split_preview['available'])
@@ -12354,6 +19504,9 @@ def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
                   '| indexed exporter will enforce the',
                   GAME_VERTEX_LIMIT, 'record limit')
 
+    if _summary is not None:
+        _summary['arm_skinning'] = json.loads(mesh.get('mowas2_continuous_arm_report', '{}'))
+        _summary['arm_thickness'] = json.loads(mesh.get('mowas2_arm_thickness_details', '{}'))
     # 8.5 export (E6.29 抽为 export_all, 便于不重跑绑定/减面单独重做导出)
     return export_all(
         mesh, tgt, output_dir, skin_name=skin_name,
@@ -12361,7 +19514,157 @@ def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
         toon_shader=toon_shader, export_route=effective_route,
         auto_split_over_limit=auto_split_over_limit,
         split_record_limit=split_record_limit,
-        split_plan_hint=(split_preview if split_will_handle_limit else None))
+        split_plan_hint=(split_preview if split_will_handle_limit else None),
+        _summary=_summary)
+
+
+def _goh_route_from_scene(export_route=None, scene=None):
+    """Resolve only the route selector needed by the GOH boundary.
+
+    The MOWAS2 implementation remains the source of truth for all scene
+    resolution and binding details.  This small helper merely decides whether
+    the dedicated GOH adapter should be entered.
+    """
+    explicit = normalize_export_route(export_route)
+    if explicit:
+        return explicit
+    active = current_export_route()
+    if active:
+        return active
+    try:
+        scene = scene or bpy.context.scene
+        targets = [obj for obj in scene.objects
+                   if obj.type == 'ARMATURE' and obj.get('gem2_world_mats')
+                   and not obj.get('gem2_narrow_shoulder')]
+        if len(targets) == 1:
+            return _infer_export_route(targets[0].get('gem2_mdl_path'))
+    except (AttributeError, RuntimeError, TypeError):
+        pass
+    return ''
+
+
+def run_full(output_dir=None, ground_z=GROUND_Z, protect_face=True,
+             protect_tight=True, enable_decimate=False, skin_name='skin',
+             pmx_path=None, texture_format='TGA', nvtt_path=None,
+             toon_shader=True, export_route=None,
+             auto_split_over_limit=False,
+             split_record_limit=GAME_VERTEX_LIMIT,
+             close_fit=None, _summary=None):
+    """Dispatch GOH through its isolated boundary; preserve MOWAS2 behavior.
+
+    The legacy runner is intentionally injected into ``goh_pipeline``.  GOH
+    metadata preparation therefore has no import-time or business-logic
+    dependency on the MOWAS2 module, while the existing implementation remains
+    available as the compatibility backend until the new GOH assets arrive.
+    """
+    route = _goh_route_from_scene(export_route)
+    runner_kwargs = {
+        'output_dir': output_dir,
+        'ground_z': ground_z,
+        'protect_face': protect_face,
+        'protect_tight': protect_tight,
+        'enable_decimate': enable_decimate,
+        'skin_name': skin_name,
+        'pmx_path': pmx_path,
+        'texture_format': texture_format,
+        'nvtt_path': nvtt_path,
+        'toon_shader': toon_shader,
+        'export_route': route or export_route,
+        'auto_split_over_limit': auto_split_over_limit,
+        'split_record_limit': split_record_limit,
+        'close_fit': close_fit,
+    }
+    if _summary is not None:
+        runner_kwargs['_summary'] = _summary
+    # All nested geometry/weight getters see the same effective route, even
+    # when a script exports MOWAS2 while the panel is still set to GOH.
+    with export_route_scope(route):
+        if route != 'GOH':
+            return _run_full_legacy(**runner_kwargs)
+
+        from .goh_pipeline import dispatch_legacy_compat
+        scene = getattr(bpy.context, 'scene', None)
+        props = getattr(scene, 'mowas2_props', None) if scene is not None else None
+        target_mdl = getattr(props, 'mdl_path', None) if props is not None else None
+        future_skeleton = None
+        future_animations = ()
+        try:
+            future_skeleton = scene.get('gem2_goh_future_skeleton', '')
+            future_animations = scene.get('gem2_goh_future_animations', ())
+        except (AttributeError, TypeError, RuntimeError):
+            pass
+        return dispatch_legacy_compat(
+            _run_full_legacy,
+            runner_kwargs=runner_kwargs,
+            scene=scene,
+            source_pmx=pmx_path,
+            target_mdl=target_mdl,
+            future_skeleton=future_skeleton,
+            future_animations=future_animations,
+        )
+
+
+def _pipeline_kwargs_from_props(props):
+    """One parameter contract for both current and historical operators."""
+    if props is None:
+        return {}
+    return {
+        'output_dir': props.output_dir,
+        'ground_z': props.ground_z,
+        'protect_face': props.protect_face,
+        'protect_tight': props.protect_tight,
+        'enable_decimate': props.enable_decimate,
+        'skin_name': props.skin_name or 'skin',
+        'pmx_path': props.pmx_path,
+        'texture_format': props.texture_format,
+        'nvtt_path': props.nvtt_path or None,
+        'toon_shader': bool(props.toon_shader and props.export_route != 'MOWAS2'),
+        'export_route': props.export_route,
+        'auto_split_over_limit': props.auto_split_over_limit,
+        'split_record_limit': props.split_record_limit,
+        'close_fit': _close_fit_options(props),
+    }
+
+
+def _invoke_pipeline_operator(operator, context):
+    _restore_mowas2_settings(context.scene, force=False)
+    _apply_export_route(context.scene.mowas2_props, src=_resolved_route_source())
+    return context.window_manager.invoke_props_dialog(operator, width=760)
+
+
+def _report_arm_skinning_warnings(operator, report, props=None, *, thickness=None):
+    messages = list(dict.fromkeys(
+        list(report.get('warnings') or []) + list((thickness or {}).get('warnings') or [])))
+    for message in messages:
+        operator.report({'WARNING'}, message)
+    if messages and props is not None:
+        props.report += '\nWARNING: ' + '\n'.join(messages)
+
+
+def _execute_pipeline_operator(operator, context, success_key, failure_key):
+    try:
+        _restore_mowas2_settings(context.scene, force=False)
+        props = getattr(context.scene, 'mowas2_props', None)
+        if props is not None:
+            _apply_export_route(props, src=_resolved_route_source())
+        summary = {}
+        out = run_full(**_pipeline_kwargs_from_props(props), _summary=summary)
+        message = _(success_key, dir=out)
+        if props is not None:
+            props.report = message
+        operator.report({'INFO'}, message)
+        if props is not None and props.mmd_preset_warning:
+            operator.report({'WARNING'}, props.mmd_preset_warning)
+        from .export_options import report_asset_summary
+        report_asset_summary(operator, summary)
+        _report_arm_skinning_warnings(operator, summary.get('arm_skinning') or {}, props,
+                                      thickness=summary.get('arm_thickness'))
+        return {'FINISHED'}
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        operator.report({'ERROR'}, _(failure_key, error=exc))
+        return {'CANCELLED'}
 
 
 class MOWAS2_OT_AutoPipeline(bpy.types.Operator):
@@ -12371,42 +19674,14 @@ class MOWAS2_OT_AutoPipeline(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def invoke(self, context, event):
-        _restore_mowas2_settings(context.scene, force=False)
-        _apply_export_route(
-            context.scene.mowas2_props, src=_resolved_route_source())
-        return context.window_manager.invoke_props_dialog(self, width=760)
+        return _invoke_pipeline_operator(self, context)
 
     def draw(self, context):
         _draw_pipeline_confirmation(self.layout, context.scene.mowas2_props)
 
     def execute(self, context):
-        try:
-            _restore_mowas2_settings(context.scene, force=False)
-            props = getattr(context.scene, 'mowas2_props', None)
-            if props is None:
-                out = run_full()
-            else:
-                _apply_export_route(props, src=_resolved_route_source())
-                out = run_full(
-                    props.output_dir, props.ground_z,
-                    protect_face=props.protect_face,
-                    protect_tight=props.protect_tight,
-                    enable_decimate=props.enable_decimate,
-                    skin_name=props.skin_name or 'skin',
-                    pmx_path=props.pmx_path,
-                    texture_format=props.texture_format,
-                    nvtt_path=props.nvtt_path or None,
-                    toon_shader=props.toon_shader,
-                    export_route=props.export_route,
-                    auto_split_over_limit=props.auto_split_over_limit,
-                    split_record_limit=props.split_record_limit)
-            self.report({'INFO'}, _("mowas2.info.pipeline_done", dir=out))
-            return {'FINISHED'}
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            self.report({'ERROR'}, _("mowas2.err.pipeline_failed", error=e))
-            return {'CANCELLED'}
+        return _execute_pipeline_operator(
+            self, context, 'mowas2.info.pipeline_done', 'mowas2.err.pipeline_failed')
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -12415,36 +19690,103 @@ class MOWAS2_OT_AutoPipeline(bpy.types.Operator):
 
 _MOWAS2_SETTINGS_ID = 'mowas2'
 _MOWAS2_PERSISTED_PROPS = (
-    'pmx_path', 'mdl_path', 'output_dir', 'export_route',
-    'mmd_import_preset', 'texture_format', 'nvtt_path',
+    'pmx_path', 'mdl_path', 'output_dir', 'export_route', 'auto_fix_textures',
+    'mmd_import_preset', 'texture_format', 'nvtt_path', 'source_normal_encoding',
     'toon_shader', 'ground_z', 'protect_face', 'protect_tight',
-    'enable_decimate', 'auto_split_over_limit', 'split_record_limit',
+    'enable_decimate', 'auto_split_over_limit', 'split_record_limit', 'export_highest_lod_only',
+    'export_fix_headgear_root', 'native_export_target',
+    'goh_tip_tuck_amount', 'goh_tip_tuck_keep', 'goh_tip_tuck_h2_share', 'goh_blade_guard_deep_medial', 'goh_girdle_smooth_band', 'goh_kk_shoulder_pad_fraction', 'goh_kk_chest_lift_scale', 'goh_kk_shoulder_min_above_arm', 'goh_shoulder_round_strength', 'goh_shoulder_round_passes',
     'skin_name',
     'goh_hand_split', 'goh_gfa_longarm',
     'goh_enlarge_head', 'goh_head_scale', 'goh_head_neck_follow',
-    'goh_alpha_test', 'goh_fix_pupil_depth', 'goh_pupil_clearance',
+    'goh_alpha_test', 'goh_face_decal_cutout',
+    'goh_fix_pupil_depth', 'goh_pupil_clearance',
+    'close_fit_enable', 'close_fit_sheer', 'close_fit_copy_weights',
+    'close_fit_hide_inner', 'close_fit_reorder', 'close_fit_inflate',
+    'close_fit_inflate_distance', 'close_fit_inner_gap',
+    'close_fit_contain', 'close_fit_contain_clearance',
     'goh_ik_updown_scale', 'goh_ik_updown_multiplier', 'goh_foot_scale',
     'goh_foot1_spacing', 'goh_thigh_width', 'goh_calf_width',
     'goh_hip_thickness', 'goh_thigh_thickness', 'goh_calf_thickness',
-    'goh_arm_span_scale', 'goh_arm_thickness',
+    'goh_arm_span_scale', 'goh_arm_thickness', 'goh_hand_thickness', 'goh_upper_arm_thickness',
+    'goh_arm_thickness_include_hands',
+    'goh_animation_shoulder_width',
     'goh_shoulder_scale',
     'goh_shoulder_inset', 'goh_shoulder_mode', 'goh_shoulder_narrow_ratio',
+    'goh_standard_source_shoulder_width',
+    'goh_standard_torso_mode', 'goh_standard_torso_bulk',
+    'goh_standard_torso_lift', 'goh_standard_torso_lift_strength',
     'goh_shoulder_attach',
     'goh_torso_ik_merge',
     'goh_iklr_keep',
-    'goh_hand_clamp', 'goh_wrist_stitch', 'goh_finger_curl',
+    'goh_hand_clamp', 'goh_wrist_stitch', 'goh_finger_curl', 'goh_hand_profile',
     'named_export_preset',
     'human_rest_duplicate_mesh', 'human_rest_exact_reverse',
 )
 _MOWAS2_PRESET_PROPS = tuple(
     name for name in _MOWAS2_PERSISTED_PROPS
     if name not in {
-        'pmx_path', 'output_dir', 'skin_name', 'named_export_preset',
-        'human_rest_duplicate_mesh', 'human_rest_exact_reverse',
+        'pmx_path', 'output_dir', 'skin_name', 'named_export_preset', 'native_export_target',
+        'human_rest_duplicate_mesh', 'human_rest_exact_reverse', 'auto_fix_textures',
     }
 )
+
+# Named export presets are also used as live viewport profiles.  Property
+# update callbacks are deliberately muted while the operator copies a preset,
+# so keep the preview dependencies explicit and replay them once afterwards.
+# These are the controls whose geometry functions are reversible on an already
+# aligned mesh.  Bone/rest controls (head scale, foot scale, shoulder skeleton
+# width, and pose-lift settings) still require running the alignment step.
+_PRESET_BODY_PREVIEW_FIELDS = frozenset((
+    'goh_standard_torso_mode', 'goh_standard_torso_bulk',
+    'goh_ik_updown_scale', 'goh_ik_updown_multiplier',
+    'goh_foot1_spacing', 'goh_thigh_width', 'goh_calf_width',
+    'goh_hip_thickness', 'goh_thigh_thickness', 'goh_calf_thickness',
+))
+_PRESET_ARM_PREVIEW_FIELDS = frozenset(('goh_arm_span_scale',))
+_PRESET_ARM_THICKNESS_FIELDS = frozenset((
+    'goh_arm_thickness', 'goh_hand_thickness', 'goh_upper_arm_thickness',
+    'goh_arm_thickness_include_hands',
+))
+_PRESET_SHOULDER_PREVIEW_FIELDS = frozenset((
+    'goh_shoulder_mode', 'goh_shoulder_inset',
+    'goh_shoulder_narrow_ratio', 'goh_shoulder_attach',
+))
+_PRESET_NECK_PREVIEW_FIELDS = frozenset(('goh_head_neck_follow',))
+_PRESET_PUPIL_PREVIEW_FIELDS = frozenset((
+    'goh_fix_pupil_depth', 'goh_pupil_clearance',
+))
 _mowas2_settings_restore_depth = 0
 _named_preset_item_cache = []
+
+
+def _migrate_hand_thickness_settings(values):
+    """Materialize the legacy linked-hand policy in saved settings/presets."""
+    values = dict(values)
+    if 'goh_hand_thickness' not in values and 'goh_arm_thickness' in values:
+        try:
+            arm = float(values['goh_arm_thickness'])
+            if not math.isfinite(arm):
+                return values
+        except (TypeError, ValueError):
+            return values
+        route = values.get('export_route') or _infer_export_route(values.get('mdl_path'))
+        # The old checkbox was only effective for GOH. Other routes always
+        # scaled hands with the arm, even when its saved value was False.
+        linked = route != 'GOH' or bool(values.get('goh_arm_thickness_include_hands', True))
+        values['goh_hand_thickness'] = max(0.20, min(5.0, arm)) if linked else 1.0
+    return values
+
+
+def _migrate_scene_hand_thickness(props):
+    if props.is_property_set('goh_hand_thickness'):
+        return
+    legacy = {field: getattr(props, field) for field in (
+        'goh_arm_thickness', 'goh_arm_thickness_include_hands')
+        if props.is_property_set(field)}
+    legacy['export_route'] = props.export_route
+    values = _migrate_hand_thickness_settings(legacy)
+    props.goh_hand_thickness = values.get('goh_hand_thickness', 1.0)
 
 
 def _infer_export_route(mdl_path):
@@ -12453,7 +19795,17 @@ def _infer_export_route(mdl_path):
     current = os.path.normcase(os.path.abspath(str(mdl_path)))
     if current == os.path.normcase(os.path.abspath(MOWAS2_ROUTE_MDL)):
         return 'MOWAS2'
-    goh_targets = (GOH_ROUTE_MDL, GOH_DEFAULT_MDL)
+    # Both bundled GOH rests count as the GOH route. GOH_ROUTE_MDL now aliases
+    # the long-arm default, so the short template must be listed explicitly or
+    # an explicitly selected short-arm skin would fall through to CUSTOM.
+    # UMA templates are GOH skeletons too. Falling back to CUSTOM hides the
+    # GOH hand-profile UI and silently leaves the legacy finger curl active.
+    samples_dir = os.path.join(os.path.dirname(__file__), 'samples')
+    goh_targets = (
+        GOH_ROUTE_MDL, GOH_DEFAULT_MDL, GOH_SHORT_ARM_MDL,
+        os.path.join(samples_dir, 'uma_gan_v2.mdl'),
+        os.path.join(samples_dir, 'uma_gan_average_v1.mdl'),
+    )
     if any(current == os.path.normcase(os.path.abspath(path))
            for path in goh_targets):
         return 'GOH'
@@ -12493,8 +19845,11 @@ def _apply_export_route(props, src=None):
     try:
         if route == 'MOWAS2':
             props.mdl_path = MOWAS2_ROUTE_MDL
-            props.goh_gfa_longarm = False
-            props.toon_shader = False
+            # goh_gfa_longarm is intentionally left alone; the route check in
+            # _goh_gfa_longarm() already forces the short contract for MOWAS2
+            # without destroying the user's GOH preference.
+            # Toon is disabled by the effective export policy, not by erasing
+            # the user's preference when switching to/from this route.
         elif route == 'GOH':
             current = bpy.path.abspath(str(getattr(props, 'mdl_path', '') or ''))
             mowas2_locked = bool(
@@ -12513,23 +19868,29 @@ def _mowas2_route_updated(props, context):
 
 
 def _mowas2_toon_updated(props, context):
-    global _mowas2_settings_restore_depth
-    if getattr(props, 'export_route', 'CUSTOM') == 'MOWAS2' \
-            and bool(props.toon_shader):
-        _mowas2_settings_restore_depth += 1
-        try:
-            props.toon_shader = False
-        finally:
-            _mowas2_settings_restore_depth -= 1
     _persist_mowas2_settings(props)
+
+
+_named_preset_numbers = globals().get('_named_preset_numbers', {})
 
 
 def _named_export_preset_items(_self, _context):
     global _named_preset_item_cache
     from .core import get_export_presets
     values = get_export_presets()
-    items = [('__NONE__', 'Select a named preset', '')]
-    items.extend((name, name, '') for name in sorted(values, key=str.casefold))
+    # Blender stores an EnumProperty's NUMBER, not its displayed identifier.
+    # Implicit list positions silently selected a different preset whenever
+    # another scene added/deleted an alphabetically earlier item. Keep numbers
+    # stable, including tombstones for deleted items in this runtime.
+    items = [('__NONE__', _('ui.preset.select'), '', 0)]
+    occupied = set(_named_preset_numbers.values()) | {0}
+    emitted = set()
+    for name in sorted(values, key=str.casefold):
+        identity = name.casefold()
+        if identity == '__none__' or identity in emitted:
+            continue
+        emitted.add(identity)
+        items.append((name, name, '', _stable_preset_number(identity, _named_preset_numbers, occupied)))
     _named_preset_item_cache = items
     return _named_preset_item_cache
 
@@ -12542,8 +19903,43 @@ def _capture_named_export_preset(props):
     values['mmd_import_preset_path'] = snapshot['preset_path']
     values['mmd_import_preset_sha256'] = snapshot['preset_sha256']
     values['saved_at'] = datetime.now(timezone.utc).isoformat(timespec='seconds')
-    if values.get('export_route') == 'MOWAS2':
-        values['toon_shader'] = False
+    return values
+
+
+def _validate_named_export_preset(props, values):
+    """Reject an invalid known control before changing any RNA or geometry.
+
+    Old subset presets and unknown/retired metadata remain compatible. Unlike
+    RNA assignment, this preflight does not silently clamp numeric values or
+    accept Boolean numbers. The MMD selector is validated by its snapshot and
+    may refer to a captured preset no longer installed on this workstation.
+    """
+    for field in _MOWAS2_PRESET_PROPS:
+        if field not in values:
+            continue
+        value = values[field]
+        prop = props.bl_rna.properties.get(field)
+        if prop is None:
+            continue
+        valid = True
+        if prop.type == 'BOOLEAN':
+            valid = type(value) is bool
+        elif prop.type == 'INT':
+            valid = (type(value) is int and prop.hard_min <= value <= prop.hard_max)
+        elif prop.type == 'FLOAT':
+            try:
+                valid = (type(value) in (int, float) and math.isfinite(value)
+                         and prop.hard_min <= value <= prop.hard_max)
+            except OverflowError:
+                valid = False
+        elif prop.type == 'STRING':
+            valid = isinstance(value, str)
+        elif prop.type == 'ENUM':
+            valid = isinstance(value, str) and bool(value)
+            if valid and field != 'mmd_import_preset':
+                valid = value in {item.identifier for item in prop.enum_items}
+        if not valid:
+            raise ValueError('Invalid export preset setting: %s=%r' % (field, value))
     return values
 
 
@@ -12551,18 +19947,24 @@ _MOWAS2_CONFIRM_FIELDS = (
     ('Remember settings', 'remember_settings'),
     ('Route', 'export_route'), ('MMD preset', 'mmd_import_preset'),
     ('Texture format', 'texture_format'), ('NVTT path', 'nvtt_path'),
+    ('Source normal encoding', 'source_normal_encoding'),
     ('ToonShader', 'toon_shader'),
     ('Ground Z', 'ground_z'), ('Decimate', 'enable_decimate'),
     ('Auto split records', 'auto_split_over_limit'),
     ('Records per PLY', 'split_record_limit'),
     ('Protect face', 'protect_face'), ('Protect tight areas', 'protect_tight'),
-    ('GOH split hands', 'goh_hand_split'),
+    ('GFA alignment + split hands', 'goh_hand_split'),
     ('GOH GFA long arm', 'goh_gfa_longarm'),
     ('Enlarge head', 'goh_enlarge_head'), ('Head scale', 'goh_head_scale'),
     ('Head/neck follow', 'goh_head_neck_follow'),
     ('Alpha test', 'goh_alpha_test'),
+    ('Face decal cutout', 'goh_face_decal_cutout'),
     ('Fix pupil depth', 'goh_fix_pupil_depth'),
     ('Pupil clearance', 'goh_pupil_clearance'),
+    ('Standard torso mode', 'goh_standard_torso_mode'),
+    ('Standard torso bulk', 'goh_standard_torso_bulk'),
+    ('Shoulder-linked torso lift', 'goh_standard_torso_lift'),
+    ('Torso lift strength', 'goh_standard_torso_lift_strength'),
     ('IK up/down scale', 'goh_ik_updown_scale'),
     ('IK up/down multiplier', 'goh_ik_updown_multiplier'),
     ('Foot scale', 'goh_foot_scale'),
@@ -12574,17 +19976,95 @@ _MOWAS2_CONFIRM_FIELDS = (
     ('Calf thickness', 'goh_calf_thickness'),
     ('Arm span scale', 'goh_arm_span_scale'),
     ('Arm thickness', 'goh_arm_thickness'),
+    ('Hand thickness', 'goh_hand_thickness'),
+    ('Upper arm thickness', 'goh_upper_arm_thickness'),
     ('Shoulder mode', 'goh_shoulder_mode'),
     ('Shoulder narrow ratio', 'goh_shoulder_narrow_ratio'),
     ('Shoulder attach', 'goh_shoulder_attach'),
     ('Shoulder inset', 'goh_shoulder_inset'),
-    ('Legacy shoulder scale', 'goh_shoulder_scale'),
+    ('Source shoulder width', 'goh_standard_source_shoulder_width'),
+    ('Animation shoulder width', 'goh_animation_shoulder_width'),
+    ('KK shoulder padding', 'goh_kk_shoulder_pad_fraction'),
+    ('KK chest lift', 'goh_kk_chest_lift_scale'),
+    ('KK shoulder minimum', 'goh_kk_shoulder_min_above_arm'),
     ('Torso IK merge', 'goh_torso_ik_merge'),
     ('IK L/R keep', 'goh_iklr_keep'),
     ('Hand clamp', 'goh_hand_clamp'),
     ('Wrist stitch', 'goh_wrist_stitch'),
     ('Finger curl', 'goh_finger_curl'),
+    ('GOH hand profile', 'goh_hand_profile'),
+    ('Auto close-fit', 'close_fit_enable'),
+    ('Sheer overlay', 'close_fit_sheer'),
+    ('Copy overlay weights', 'close_fit_copy_weights'),
+    ('Reorder overlays', 'close_fit_reorder'),
+    ('Contain inner surface', 'close_fit_contain'),
+    ('Contain clearance', 'close_fit_contain_clearance'),
+    ('Inflate overlay', 'close_fit_inflate'),
+    ('Inflation distance', 'close_fit_inflate_distance'),
 )
+
+
+def _pipeline_confirmation_values(props):
+    """Report effective policy, not disabled preferences or retired controls."""
+    from .goh_hand_profile import effective_profile
+    from .goh_pipeline import GOH_NARROW_LOWER_BODY_POLICY, lower_body_shape_policy
+    scene = _scene_for_props(props)
+    route = current_export_route() or props.export_route
+    mode, target = '', None
+    try:
+        src, target, mesh, _root = resolve_scene(scene)
+        mode = str(mesh.get('mowas2_source_mode') or detect_source_mode(src=src))
+    except (RuntimeError, ValueError, AttributeError, ReferenceError):
+        pass
+    values = {field: getattr(props, field) for _label, field in _MOWAS2_CONFIRM_FIELDS}
+    values['export_route'] = route
+    values['toon_shader'] = bool(props.toon_shader and route != 'MOWAS2')
+    values['goh_gfa_longarm'] = (route != 'MOWAS2' and (
+        bool(props.goh_gfa_longarm) or mode == 'kk'
+        or (target is not None and _target_is_long_arm_rest(target))))
+    values['goh_hand_profile'] = effective_profile(
+        route, props.goh_hand_split, props.goh_hand_profile)
+    lower_fields = {
+        'goh_foot1_spacing', 'goh_thigh_width', 'goh_calf_width',
+        'goh_hip_thickness',
+    }
+    if lower_body_shape_policy(route, props.goh_shoulder_mode) == GOH_NARROW_LOWER_BODY_POLICY:
+        values.update({field: 1.0 for field in lower_fields})
+    ignored = set()
+    if props.texture_format != 'DDS':
+        ignored.add('nvtt_path')
+    if not props.enable_decimate:
+        ignored.update(('protect_face', 'protect_tight'))
+    if not props.goh_enlarge_head:
+        ignored.update(('goh_head_scale', 'goh_head_neck_follow'))
+    if not props.goh_fix_pupil_depth:
+        ignored.add('goh_pupil_clearance')
+    if not props.close_fit_enable:
+        ignored.update(field for field in values if field.startswith('close_fit_')
+                       and field not in {'close_fit_enable', 'close_fit_sheer'})
+    else:
+        if not props.close_fit_contain:
+            ignored.add('close_fit_contain_clearance')
+        if not props.close_fit_inflate:
+            ignored.add('close_fit_inflate_distance')
+    if props.goh_shoulder_mode != 'SKELETON':
+        ignored.update(('goh_shoulder_narrow_ratio', 'goh_shoulder_attach'))
+    else:
+        ignored.add('goh_shoulder_inset')
+    if mode and mode != 'mmd':
+        ignored.update(field for field in values if field.startswith('goh_standard_'))
+        ignored.update(('goh_animation_shoulder_width', 'goh_finger_curl'))
+    if mode and mode != 'kk':
+        ignored.update(field for field in values if field.startswith('goh_kk_'))
+        ignored.add('goh_hand_clamp')
+    if mode in {'mmd', 'kk'}:
+        ignored.add('goh_wrist_stitch')
+    if values['goh_hand_profile'] != 'LEGACY':
+        ignored.add('goh_finger_curl')
+    if route != 'GOH':
+        ignored.add('goh_hand_profile')
+    return [(label, field, values[field]) for label, field in _MOWAS2_CONFIRM_FIELDS
+            if field not in ignored]
 
 
 def _setting_summary_value(value):
@@ -12596,27 +20076,35 @@ def _setting_summary_value(value):
 
 
 def _draw_pipeline_confirmation(layout, props):
-    layout.label(text='Confirm the remembered settings before running',
+    layout.label(text=_('ui.confirm.title'),
                  icon='QUESTION')
     paths = layout.box()
-    paths.label(text='PMX: ' + str(props.pmx_path or '(scene source)'))
-    paths.label(text='Target: ' + str(props.mdl_path))
-    paths.label(text='Entity: ' + str(props.skin_name or 'skin'))
-    paths.label(text='Output: ' + str(props.output_dir))
+    paths.label(text='PMX: ' + str(props.pmx_path or _('ui.confirm.scene')))
+    paths.label(text=_('ui.confirm.target', value=str(props.mdl_path)))
+    paths.label(text=_('ui.confirm.entity', value=str(props.skin_name or 'skin')))
+    paths.label(text=_('ui.confirm.output', value=str(props.output_dir)))
     flow = layout.column_flow(columns=2, align=True)
-    for label, field in _MOWAS2_CONFIRM_FIELDS:
-        value = getattr(props, field)
+    for label, field, value in _pipeline_confirmation_values(props):
         icon = 'CHECKMARK' if value is True else ('X' if value is False else 'DOT')
+        prop = props.bl_rna.properties.get(field)
+        label = prop.name if prop else label
+        if field in {'goh_arm_thickness', 'goh_hand_thickness', 'goh_upper_arm_thickness'}:
+            label = _('mowas2.prop.' + field)
+        if prop and prop.type == 'ENUM':
+            item = prop.enum_items.get(str(value))
+            if item is not None:
+                value = item.name
         flow.label(text='%s: %s' % (label, _setting_summary_value(value)),
                    icon=icon)
     try:
-        snapshot = _effective_mmd_import_snapshot(bpy.context.scene, props)
+        scene = _scene_for_props(props)
+        snapshot = _effective_mmd_import_snapshot(scene, props, readonly=True)
         mmd_settings = snapshot['settings']
         mmd_box = layout.box()
-        mmd_box.label(text='MMD Tools immutable import snapshot', icon='IMPORT')
-        mmd_box.label(text='Preset: ' + snapshot['preset'])
-        mmd_box.label(text='Source: ' + (snapshot['preset_path'] or '(built-in/captured)'))
-        mmd_box.label(text='SHA-256: ' + (snapshot['preset_sha256'] or '(built-in)'))
+        mmd_box.label(text=_('ui.confirm.snapshot'), icon='IMPORT')
+        mmd_box.label(text=_('ui.confirm.preset', value=snapshot['preset']))
+        mmd_box.label(text=_('ui.confirm.source', value=snapshot['preset_path'] or _('ui.confirm.builtin_captured')))
+        mmd_box.label(text='SHA-256: ' + (snapshot['preset_sha256'] or _('ui.confirm.builtin')))
         mmd_flow = mmd_box.column_flow(columns=2, align=True)
         for field in sorted(mmd_settings, key=str.casefold):
             value = mmd_settings[field]
@@ -12624,9 +20112,9 @@ def _draw_pipeline_confirmation(layout, props):
             mmd_flow.label(
                 text='%s: %s' % (field, _setting_summary_value(value)), icon=icon)
     except Exception as exc:
-        layout.label(text='MMD preset unavailable: ' + str(exc), icon='ERROR')
+        layout.label(text=_('ui.confirm.unavailable', error=str(exc)), icon='ERROR')
     if props.export_route == 'MOWAS2':
-        layout.label(text='MOWAS2 invariant: ToonShader forced ✗', icon='LOCKED')
+        layout.label(text=_('ui.confirm.mow'), icon='LOCKED')
 
 
 def _persist_mowas2_settings(props):
@@ -12654,54 +20142,202 @@ def _mowas2_setting_updated(props, context):
     _persist_mowas2_settings(props)
 
 
-def _mowas2_mmd_preset_updated(props, context):
-    if not _mowas2_settings_restore_depth and context is not None:
-        try:
-            snapshot = mmd_import_preset_snapshot(props.mmd_import_preset)
-            _store_mmd_import_snapshot(context.scene, snapshot)
-        except Exception as exc:
-            for key in (_MMD_SCENE_PRESET_KEY, _MMD_SCENE_SETTINGS_KEY,
-                        _MMD_SCENE_PATH_KEY, _MMD_SCENE_SHA256_KEY):
-                try:
-                    del context.scene[key]
-                except KeyError:
-                    pass
-            print('[MOWAS2] MMD preset snapshot failed:', exc)
+def _mowas2_shoulder_tune_updated(props, context):
+    # The pass versions are algorithm versions, not process counters.  The
+    # current slider values are persisted in per-mesh signatures and stale
+    # mutated weights are sent through a clean PMX rebuild.
     _persist_mowas2_settings(props)
 
 
-def _preview_aligned_geometry(props, context, kind):
+def _mowas2_kk_shoulder_line_updated(props, context):
+    # These are skeleton-level inputs.  Their saved signature forces a clean
+    # alignment after a change; a module-global counter would reset on restart.
+    if _mowas2_settings_restore_depth:
+        return
+    _persist_mowas2_settings(props)
+
+
+def _mowas2_mmd_preset_updated(props, context):
+    if not _mowas2_settings_restore_depth and context is not None:
+        scene = _scene_for_props(props, fallback=getattr(context, 'scene', None))
+        _effective_mmd_import_snapshot(scene, props, refresh=True)
+    _persist_mowas2_settings(props)
+
+
+_LIVE_PREVIEW_BASE = 'gem2_live_preview_base'
+_LIVE_PREVIEW_BASELINES = (
+    # Later passes are restored first.  Their snapshots contain the earlier
+    # pass, so this unwinds a mesh that was already previewed before this
+    # shared baseline was introduced.
+    'gem2_pupil_depth_base', 'gem2_neck_follow_base',
+    'gem2_shoulder_inset_base', 'gem2_arm_thickness_base',
+    'gem2_arm_inset_base', 'gem2_ankle_smooth_base',
+    'gem2_upper_xy_thick_base', 'gem2_foot1_spacing_base',
+    'gem2_ik_updown_width_base',
+)
+_LIVE_PREVIEW_MARKERS = (
+    'mowas2_pupil_depth_version', 'mowas2_neck_follow_version',
+    'mowas2_shoulder_inset_version', 'mowas2_arm_thickness_version',
+    'mowas2_arm_inset_version', 'mowas2_ankle_smooth_version',
+    'mowas2_upper_xy_thick_version', 'mowas2_body_curve_version',
+)
+
+
+def _remove_mesh_attribute(mesh, name):
+    attribute = mesh.data.attributes.get(name)
+    if attribute is not None:
+        mesh.data.attributes.remove(attribute)
+
+
+def _restore_live_preview_baselines(mesh):
+    """Unwind pre-shared per-pass snapshots to the aligned neutral mesh."""
+    restored = 0
+    for name in _LIVE_PREVIEW_BASELINES:
+        attribute = mesh.data.attributes.get(name)
+        if attribute is None or len(attribute.data) != len(mesh.data.vertices):
+            continue
+        restored += _restore_point_vectors(
+            mesh, attribute, range(len(mesh.data.vertices)))
+    return restored
+
+
+def _prepare_live_preview_replay(mesh):
+    """Return a common aligned baseline and clear per-pass preview state."""
+    base = mesh.data.attributes.get(_LIVE_PREVIEW_BASE)
+    if base is None or (base.domain != 'POINT'
+                        or base.data_type != 'FLOAT_VECTOR'
+                        or len(base.data) != len(mesh.data.vertices)):
+        # Existing 1.3.67 meshes have individual pass snapshots but no shared
+        # one.  Unwind those snapshots once before capturing the common base;
+        # a newly aligned mesh simply has no snapshots and is copied as-is.
+        _restore_live_preview_baselines(mesh)
+        for name in _LIVE_PREVIEW_BASELINES:
+            _remove_mesh_attribute(mesh, name)
+        base = _ensure_point_vector_attribute(mesh, _LIVE_PREVIEW_BASE)
+    else:
+        _restore_point_vectors(mesh, base, range(len(mesh.data.vertices)))
+        for name in _LIVE_PREVIEW_BASELINES:
+            _remove_mesh_attribute(mesh, name)
+    for name in _LIVE_PREVIEW_MARKERS:
+        if name in mesh:
+            del mesh[name]
+    return base
+
+
+def _apply_aligned_preview_geometry(mesh, src, tgt, mirrored, kind):
+    if kind == 'pupil':
+        return goh_fix_pupil_depth_geometry(mesh, src, force=True)
+    if kind == 'shoulder':
+        return goh_adjust_body_curve_geometry(
+            mesh, src, tgt, mirrored=mirrored, force=True)
+    if kind == 'shoulder_inset':
+        return goh_adjust_shoulder_inset_geometry(
+            mesh, src, tgt, mirrored=mirrored, force=True)
+    if kind == 'arm':
+        return goh_adjust_arm_inset_geometry(
+            mesh, src, tgt, mirrored=mirrored, force=True)
+    if kind == 'arm_thickness':
+        return goh_adjust_arm_thickness_geometry(
+            mesh, src, tgt, mirrored=mirrored, force=True)
+    return goh_scale_neck_follow_geometry(mesh, src, force=True)
+
+
+@_readable_mesh_export
+def _replay_live_geometry_controls(props, context, requested_kinds=None):
+    """Rebuild all reversible previews from one neutral aligned snapshot.
+
+    Arm span and arm/hand thickness used to own separate baselines. Changing
+    them in the opposite order could restore one pass over the other and leave
+    a stale deformation behind. Replaying the complete active set makes slider
+    order, preset loading, and reset-to-neutral deterministic.
+    """
+    _persist_mowas2_settings(props)
+    if _mowas2_settings_restore_depth or context is None:
+        return False
+    try:
+        # Update callbacks can be invoked for a Scene datablock that is not
+        # the active UI scene (for example, preset migration or scripted batch
+        # edits).  Resolving through bpy.context.scene here would then replay
+        # the other scene's geometry while persisting the requested scene's
+        # settings.  The PropertyGroup owner is the authoritative scene.
+        operation_scene = _scene_for_props(
+            props, fallback=getattr(context, 'scene', None))
+        src, tgt, mesh, _root = resolve_scene(operation_scene)
+        if not bool(mesh.get('mowas2_frozen')):
+            return False
+        continuous_arm_preview = (
+            mesh.get('mowas2_continuous_arm_version', 0) >= 1
+            and mesh.data.attributes.get('gem2_arm_thickness_weights') is not None)
+        if mesh.parent is tgt:
+            # A bound mesh has no neutral unbound snapshot for most geometry
+            # passes.  Preserve the established continuous arm-thickness cache
+            # and let the normal per-kind guard decide which bound-safe preview
+            # (thickness, pupil, or shoulder inset) may run.
+            kinds = tuple(requested_kinds or ('arm_thickness',))
+            if not continuous_arm_preview and kinds == ('arm_thickness',):
+                print('[preview:all] skipped: reopen the aligned snapshot before binding')
+                return False
+            for kind in kinds:
+                _preview_aligned_geometry(props, context, kind,
+                                           scene=operation_scene)
+            return bool(kinds)
+        _prepare_live_preview_replay(mesh)
+        mirrored = bool(mesh.get('mowas2_mirrored'))
+        def apply(kind):
+            try:
+                return _apply_aligned_preview_geometry(
+                    mesh, src, tgt, mirrored, kind)
+            except Exception as exc:
+                # A legacy fixture may lack the lower-body policy needed by
+                # the body pass while its arm cache is still fully valid.
+                # Keep replaying independent passes instead of discarding the
+                # requested arm/hand preview because one optional pass failed.
+                print('[preview:%s] skipped: %s' % (kind, exc))
+                return None
+        apply('shoulder')
+        # Body preview also owns the upper-body XY and ankle continuity passes.
+        try:
+            goh_adjust_upper_body_xy_thickness(
+                mesh, src, tgt, mirrored=mirrored, force=True)
+        except Exception as exc:
+            print('[preview:upper-xy] skipped:', exc)
+        try:
+            goh_smooth_ankle_junction(mesh, tgt, force=True)
+        except Exception as exc:
+            print('[preview:ankle] skipped:', exc)
+        apply('arm')
+        apply('arm_thickness')
+        apply('shoulder_inset')
+        apply('neck')
+        apply('pupil')
+        return True
+    except Exception as exc:
+        print('[preview:all] skipped:', exc)
+        return False
+
+
+def _preview_aligned_geometry(props, context, kind, scene=None):
     _persist_mowas2_settings(props)
     if _mowas2_settings_restore_depth or context is None:
         return
     try:
-        src, tgt, mesh, _root = resolve_scene()
+        operation_scene = _scene_for_props(
+            props, fallback=scene or getattr(context, 'scene', None))
+        src, tgt, mesh, _root = resolve_scene(operation_scene)
         if not bool(mesh.get('mowas2_frozen')):
             return
-        if kind in {'shoulder', 'shoulder_inset', 'arm', 'arm_thickness', 'neck'} and mesh.parent is tgt:
+        continuous_arm_preview = (
+            kind == 'arm_thickness'
+            and mesh.get('mowas2_continuous_arm_version', 0) >= 1
+            and mesh.data.attributes.get('gem2_arm_thickness_weights') is not None)
+        if (kind in {'shoulder', 'arm', 'arm_thickness', 'neck'} and mesh.parent is tgt
+                and not continuous_arm_preview
+                and not (kind == 'shoulder' and mesh.get('mowas2_source_mode') == 'mmd')):
             print('[preview:%s] skipped: reopen the aligned snapshot before binding'
                   % kind)
             return
-        if kind == 'pupil':
-            result = goh_fix_pupil_depth_geometry(mesh, src, force=True)
-        elif kind == 'shoulder':
-            result = goh_adjust_body_curve_geometry(
-                mesh, src, tgt, mirrored=bool(mesh.get('mowas2_mirrored')),
-                force=True)
-        elif kind == 'shoulder_inset':
-            result = goh_adjust_shoulder_inset_geometry(
-                mesh, src, tgt, mirrored=bool(mesh.get('mowas2_mirrored')),
-                force=True)
-        elif kind == 'arm':
-            result = goh_adjust_arm_inset_geometry(
-                mesh, src, tgt, mirrored=bool(mesh.get('mowas2_mirrored')),
-                force=True)
-        elif kind == 'arm_thickness':
-            result = goh_adjust_arm_thickness_geometry(
-                mesh, src, tgt, mirrored=bool(mesh.get('mowas2_mirrored')),
-                force=True)
-        else:
-            result = goh_scale_neck_follow_geometry(mesh, src, force=True)
+        result = _apply_aligned_preview_geometry(
+            mesh, src, tgt, bool(mesh.get('mowas2_mirrored')), kind)
         print('[preview:%s] %s' % (kind, result))
     except Exception as exc:
         # Property updates also occur in unrelated/imported PLY scenes. Those do
@@ -12710,40 +20346,43 @@ def _preview_aligned_geometry(props, context, kind):
 
 
 def _mowas2_pupil_preview_updated(props, context):
-    _preview_aligned_geometry(props, context, 'pupil')
+    _replay_live_geometry_controls(props, context, ('pupil',))
 
 
 def _mowas2_neck_preview_updated(props, context):
-    _preview_aligned_geometry(props, context, 'neck')
+    _replay_live_geometry_controls(props, context, ('neck',))
 
 
 def _mowas2_body_preview_updated(props, context):
+    _replay_live_geometry_controls(props, context, ('shoulder',))
+
+
+def _mowas2_arm_preview_updated(props, context):
+    _replay_live_geometry_controls(props, context, ('arm',))
+
+
+def _mowas2_arm_thickness_preview_updated(props, context):
+    # Explicit neutral default for newly configured scenes. Migration only
+    # happens while restoring legacy settings, never while dragging a slider.
+    if not _mowas2_settings_restore_depth and not props.is_property_set('goh_hand_thickness'):
+        props['goh_hand_thickness'] = 1.0
+    _replay_live_geometry_controls(props, context, ('arm_thickness',))
+
+
+def _mowas2_shoulder_inset_preview_updated(props, context):
     _persist_mowas2_settings(props)
     if _mowas2_settings_restore_depth or context is None:
         return
     try:
-        _src, _tgt, mesh, _root = resolve_scene()
-        if mesh is not None and bool(mesh.get('mowas2_frozen')):
-            _preview_aligned_geometry(props, context, 'shoulder')
-            try:
-                _src, tgt, mesh, _root = resolve_scene()
-                goh_smooth_ankle_junction(mesh, tgt, force=True)
-            except Exception:
-                pass
-    except Exception as exc:
-        print('[preview:body] skipped: %s' % exc)
-
-
-def _mowas2_arm_preview_updated(props, context):
-    _preview_aligned_geometry(props, context, 'arm')
-
-
-def _mowas2_arm_thickness_preview_updated(props, context):
-    _preview_aligned_geometry(props, context, 'arm_thickness')
-
-
-def _mowas2_shoulder_inset_preview_updated(props, context):
-    _preview_aligned_geometry(props, context, 'shoulder_inset')
+        operation_scene = _scene_for_props(
+            props, fallback=getattr(context, 'scene', None))
+        src, _tgt, _mesh, _root = resolve_scene(operation_scene)
+        if detect_source_mode(src=src) == 'mmd' and props.goh_shoulder_mode == 'SKELETON':
+            print('[shoulder-mmd] 窄肩系数已保存；重新运行步骤3生效，前臂和手掌保持固定。')
+            return
+    except Exception:
+        pass
+    _replay_live_geometry_controls(props, context, ('shoulder_inset',))
 
 
 def _mowas2_shoulder_preview_updated(props, context):
@@ -12751,53 +20390,105 @@ def _mowas2_shoulder_preview_updated(props, context):
     _persist_mowas2_settings(props)
 
 
+def _refresh_geometry_after_preset(props, context, previous):
+    """Replay live geometry passes after a named preset is copied.
+
+    Preset loading suppresses RNA update callbacks so that one load does not
+    run a half-applied sequence.  Previously only arm thickness was refreshed,
+    which left arm span, torso and shoulder controls changed in the panel but
+    unchanged in the aligned mesh until the user ran the pipeline again.
+    Keep the same order as the alignment pipeline and let each pass restore its
+    own baseline before applying the new value.
+    """
+    changed = {
+        name for name in _MOWAS2_PRESET_PROPS
+        if name in previous and previous[name] != getattr(props, name)
+    }
+    if not changed:
+        _persist_mowas2_settings(props)
+        return set()
+
+    if (changed & (_PRESET_BODY_PREVIEW_FIELDS
+                   | _PRESET_ARM_PREVIEW_FIELDS
+                   | _PRESET_ARM_THICKNESS_FIELDS
+                   | _PRESET_SHOULDER_PREVIEW_FIELDS
+                   | _PRESET_NECK_PREVIEW_FIELDS
+                   | _PRESET_PUPIL_PREVIEW_FIELDS)):
+        _replay_live_geometry_controls(props, context)
+    _persist_mowas2_settings(props)
+    return changed
+
+
+def _mowas2_settings_ready(props):
+    return props.settings_initialized and props.is_property_set('goh_hand_thickness')
+
+
+def _defer_mowas2_settings_restore(props):
+    # Blender forbids writes to Scene data during Panel.draw. Coalesce requests
+    # from the panels and restore on the main thread once drawing has finished.
+    if (not _mowas2_settings_ready(props)
+            and not bpy.app.timers.is_registered(_restore_all_mowas2_settings)):
+        bpy.app.timers.register(_restore_all_mowas2_settings)
+
+
 def _restore_mowas2_settings(scene, force=False):
     global _mowas2_settings_restore_depth
     props = getattr(scene, 'mowas2_props', None)
     if props is None:
         return
-    if not force and props.settings_initialized:
+    if not force and _mowas2_settings_ready(props):
         return
     from .core import get_panel_settings, get_paths
-    saved = get_panel_settings(_MOWAS2_SETTINGS_ID)
+    saved = _migrate_hand_thickness_settings(get_panel_settings(_MOWAS2_SETTINGS_ID))
     saved_remember = saved.get('remember_settings', True)
     remember = saved_remember if isinstance(saved_remember, bool) else True
     _mowas2_settings_restore_depth += 1
     try:
+        _migrate_scene_hand_thickness(props)
         props.remember_settings = remember
+        props.mmd_preset_warning = ''
+        selected = None
+        snapshot_error = None
         if remember:
+            selected = saved.get('mmd_import_preset', props.mmd_import_preset)
             for name in _MOWAS2_PERSISTED_PROPS:
-                if name not in saved:
+                if name == 'mmd_import_preset' or name not in saved:
                     continue
                 try:
                     setattr(props, name, saved[name])
                 except (AttributeError, TypeError, ValueError):
-                    print('[MOWAS2] ignored invalid saved setting %s=%r'
+                    print('[MOWAS2] WARNING: ignored invalid saved setting %s=%r'
                           % (name, saved[name]))
-            if 'output_dir' not in saved:
+            if not props.is_property_set('output_dir'):
                 previous_export = get_paths().get('export') or ''
                 if previous_export:
                     props.output_dir = previous_export
             if 'export_route' not in saved:
-                props.export_route = _infer_export_route(
-                    saved.get('mdl_path', props.mdl_path))
+                props.export_route = _infer_export_route(props.mdl_path)
             _apply_export_route(props, src=_resolved_route_source())
             settings_json = saved.get('mmd_import_settings_json')
-            if isinstance(settings_json, str) and settings_json.strip():
+            if settings_json:
                 try:
-                    _store_mmd_import_snapshot(scene, {
-                        'preset': saved.get('mmd_import_preset')
-                        or getattr(props, 'mmd_import_preset', ''),
+                    captured = _validated_mmd_import_snapshot({
+                        'preset': selected,
                         'preset_path': saved.get('mmd_import_preset_path', ''),
                         'preset_sha256': saved.get('mmd_import_preset_sha256', ''),
                         'settings': json.loads(settings_json),
                     })
-                except (TypeError, ValueError, json.JSONDecodeError) as exc:
-                    print('[MOWAS2] ignored invalid saved MMD snapshot:', exc)
+                    _validate_pipeline_mmd_invariants(captured['settings'])
+                except (TypeError, ValueError) as exc:
+                    snapshot_error = exc
+                else:
+                    _store_mmd_import_snapshot(scene, captured)
+        snapshot = _effective_mmd_import_snapshot(scene, props, preset_name=selected)
+        if snapshot_error and not props.mmd_preset_warning:
+            props.mmd_preset_warning = _('ui.preset.fallback',
+                name=_normalized_mmd_preset_name(selected), active=snapshot['preset'],
+                error=str(snapshot_error))
+            print('[MOWAS2] WARNING:', props.mmd_preset_warning)
         props.settings_initialized = True
     finally:
         _mowas2_settings_restore_depth -= 1
-    _effective_mmd_import_snapshot(scene, props)
 
 
 def _restore_all_mowas2_settings(force=False):
@@ -12816,6 +20507,8 @@ def _mowas2_blend_import_post(_context):
 
 
 def _remove_mowas2_settings_handlers():
+    if bpy.app.timers.is_registered(_restore_all_mowas2_settings):
+        bpy.app.timers.unregister(_restore_all_mowas2_settings)
     for handlers, function_name in (
             (bpy.app.handlers.load_post, '_mowas2_load_post'),
             (bpy.app.handlers.blend_import_post, '_mowas2_blend_import_post')):
@@ -12834,27 +20527,33 @@ def _register_mowas2_settings_handlers():
 class MOWAS2_SceneProps(bpy.types.PropertyGroup):
     settings_initialized: bpy.props.BoolProperty(
         default=False, options={'HIDDEN', 'SKIP_SAVE'})
+    mmd_preset_warning: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     remember_settings: bpy.props.BoolProperty(
         name=_("mowas2.prop.remember_settings"),
         description=_("mowas2.prop.remember_settings.desc"),
         default=True, update=_mowas2_setting_updated)
+    auto_fix_textures: bpy.props.BoolProperty(
+        name=_("mowas2.prop.auto_fix_textures"),
+        description=_("mowas2.prop.auto_fix_textures.desc"),
+        default=True, update=_mowas2_setting_updated)
     export_route: bpy.props.EnumProperty(
-        name="Export Route",
-        description="Choose the reference skeleton and route invariants",
+        name=_("ui.route.name"),
+        description=_("ui.route.desc"),
         items=(
-            ('GOH', 'GOH', 'GOH materials/hand weights; pick any human skeleton MDL'),
-            ('MOWAS2', 'MOWAS2', 'Use samples/MOWAS2.mdl and disable ToonShader'),
-            ('CUSTOM', 'Custom MDL', 'Keep the selected target MDL'),
+            ('GOH', 'GOH', _("ui.route.goh_desc")),
+            ('MOWAS2', 'MOWAS2', _("ui.route.mow_desc")),
+            ('CUSTOM', _("ui.route.custom"), _("ui.route.custom_desc")),
         ),
         default='GOH', update=_mowas2_route_updated)
     mmd_import_preset: bpy.props.EnumProperty(
-        name="MMD Import Preset",
-        description="MMD Tools operator preset used for initial import and reimport",
+        name=_("ui.preset.mmd"),
+        description=_("ui.preset.mmd_desc"),
         items=_mmd_import_preset_items,
+        default=1 if _MMD_RECOMMENDED_PRESET in list_mmd_import_presets() else 0,
         update=_mowas2_mmd_preset_updated)
     named_export_preset: bpy.props.EnumProperty(
-        name="Named Export Preset",
-        description="Saved export settings (input, entity and output paths are excluded)",
+        name=_("ui.preset.named"),
+        description=_("ui.preset.named_desc"),
         items=_named_export_preset_items,
         options={'SKIP_SAVE'})
     pmx_path: bpy.props.StringProperty(
@@ -12882,6 +20581,15 @@ class MOWAS2_SceneProps(bpy.types.PropertyGroup):
              _("mowas2.prop.texture_format.dds.desc")),
         ),
         default='TGA', update=_mowas2_setting_updated)
+    source_normal_encoding: bpy.props.EnumProperty(
+        name=_("source.normal.encoding"),
+        description=_("source.normal.desc"),
+        items=(('auto', _("source.normal.auto"), _("source.normal.skip")),
+               ('rgb-opengl', 'OpenGL RGB', _("source.normal.unknown")),
+               ('rgb-directx', 'DirectX RGB', _("source.normal.unknown")),
+               ('unity-ag', 'Unity AG', _("source.normal.unknown")),
+               ('goh-ag', 'GOH AG', _("source.normal.unknown"))),
+        default='auto', update=_mowas2_setting_updated)
     nvtt_path: bpy.props.StringProperty(
         name=_("mowas2.prop.nvtt_path"),
         subtype='FILE_PATH',
@@ -12958,6 +20666,10 @@ class MOWAS2_SceneProps(bpy.types.PropertyGroup):
         description=_("mowas2.prop.goh_alpha_test.desc"),
         default=GOH_ALPHA_TEST_TRANSPARENT,
         update=_mowas2_setting_updated)
+    goh_face_decal_cutout: bpy.props.BoolProperty(
+        name=_("mowas2.prop.goh_face_decal_cutout"),
+        description=_("mowas2.prop.goh_face_decal_cutout.desc"),
+        default=False, update=_mowas2_setting_updated)
     goh_fix_pupil_depth: bpy.props.BoolProperty(
         name=_("mowas2.prop.goh_fix_pupil_depth"),
         description=_("mowas2.prop.goh_fix_pupil_depth.desc"),
@@ -12967,8 +20679,69 @@ class MOWAS2_SceneProps(bpy.types.PropertyGroup):
         description=_("mowas2.prop.goh_pupil_clearance.desc"),
         default=0.006, min=0.0, max=0.1, soft_min=0.002,
         soft_max=0.05, precision=4, update=_mowas2_pupil_preview_updated)
+    close_fit_enable: bpy.props.BoolProperty(
+        name=_("mowas2.close_fit.enable"),
+        description=_("mowas2.close_fit.enable.desc"),
+        default=False, update=_mowas2_setting_updated)
+    close_fit_sheer: bpy.props.BoolProperty(
+        name=_("mowas2.close_fit.sheer"),
+        description=_("mowas2.close_fit.sheer.desc"),
+        default=False, update=_mowas2_setting_updated)
+    close_fit_copy_weights: bpy.props.BoolProperty(
+        name=_("mowas2.close_fit.copy_weights"),
+        description=_("mowas2.close_fit.copy_weights.desc"),
+        default=True, update=_mowas2_setting_updated)
+    close_fit_hide_inner: bpy.props.BoolProperty(
+        name=_("mowas2.close_fit.hide_inner"),
+        description=_("mowas2.close_fit.hide_inner.desc"),
+        default=False, update=_mowas2_setting_updated)
+    close_fit_reorder: bpy.props.BoolProperty(
+        name=_("mowas2.close_fit.reorder"),
+        description=_("mowas2.close_fit.reorder.desc"),
+        default=True, update=_mowas2_setting_updated)
+    close_fit_inflate: bpy.props.BoolProperty(
+        name=_("mowas2.close_fit.inflate"),
+        description=_("mowas2.close_fit.inflate.desc"),
+        default=False, update=_mowas2_setting_updated)
+    close_fit_inflate_distance: bpy.props.FloatProperty(
+        name=_("mowas2.close_fit.inflate_distance"),
+        description=_("mowas2.close_fit.inflate_distance.desc"),
+        default=0.025, min=0.0, max=0.2, soft_min=0.005,
+        soft_max=0.08, precision=4, update=_mowas2_setting_updated)
+    close_fit_inner_gap: bpy.props.FloatProperty(
+        name=_("mowas2.close_fit.inner_gap"),
+        description=_("mowas2.close_fit.inner_gap.desc"),
+        default=0.05, min=0.0, max=0.5, soft_min=0.01,
+        soft_max=0.15, precision=4, update=_mowas2_setting_updated)
+    close_fit_contain: bpy.props.BoolProperty(
+        name=_("mowas2.close_fit.contain"),
+        description=_("mowas2.close_fit.contain.desc"),
+        default=True, update=_mowas2_setting_updated)
+    close_fit_contain_clearance: bpy.props.FloatProperty(
+        name=_("mowas2.close_fit.contain_clearance"),
+        description=_("mowas2.close_fit.contain_clearance.desc"),
+        default=0.012, min=0.0, max=0.08, soft_min=0.004,
+        soft_max=0.03, precision=4, update=_mowas2_setting_updated)
     # UpperBody2 的权重映射到目标 ik_updown；启用后按 GFA 自动基准
     # WidthExtraScaling_PerStep**0.5 再乘下面的可调倍率。
+    goh_standard_torso_mode: bpy.props.EnumProperty(
+        name=_("ui.torso.mode"),
+        items=(('OFF', _("ui.torso.off"), _("ui.torso.off_desc")),
+               ('AUTO', _("ui.torso.auto"), _("ui.torso.auto_desc")),
+               ('MANUAL', _("ui.torso.manual"), _("ui.torso.manual_desc"))),
+        default='AUTO', update=_mowas2_body_preview_updated)
+    goh_standard_torso_bulk: bpy.props.FloatProperty(
+        name=_("ui.torso.bulk"), default=1.0, min=0.8, max=1.5,
+        description=_("ui.torso.bulk_desc"),
+        precision=3, update=_mowas2_body_preview_updated)
+    goh_standard_torso_lift: bpy.props.BoolProperty(
+        name=_("ui.torso.lift"), default=True,
+        description=_("ui.torso.lift_desc"),
+        update=_mowas2_setting_updated)
+    goh_standard_torso_lift_strength: bpy.props.FloatProperty(
+        name=_("ui.torso.strength"), default=1.0, min=0.0, max=2.0,
+        description=_("ui.torso.strength_desc"),
+        precision=3, update=_mowas2_setting_updated)
     goh_ik_updown_scale: bpy.props.BoolProperty(
         name=_("mowas2.prop.goh_ik_updown_scale"),
         description=_("mowas2.prop.goh_ik_updown_scale.desc"),
@@ -12980,7 +20753,7 @@ class MOWAS2_SceneProps(bpy.types.PropertyGroup):
         min=0.8, max=1.3, soft_min=0.95, soft_max=1.15,
         precision=3, update=_mowas2_body_preview_updated)
     # 脚部尺寸倍率：脚/鞋在贴地归一化时按目标 ankle 锚点缩放，
-    # 脚底始终钳在地面，不会陷地。1.0 保持旧的贴地压缩行为。
+    # 脚底始终钳在地面，不会陷地。1.0 只接地，不压缩脚掌。
     goh_foot_scale: bpy.props.FloatProperty(
         name=_("mowas2.prop.goh_foot_scale"),
         description=_("mowas2.prop.goh_foot_scale.desc"),
@@ -13024,8 +20797,22 @@ class MOWAS2_SceneProps(bpy.types.PropertyGroup):
         default=1.0, min=0.75, max=1.1, soft_min=0.9, soft_max=1.05,
         precision=3, update=_mowas2_arm_preview_updated)
     goh_arm_thickness: bpy.props.FloatProperty(
-        name=_("mowas2.prop.goh_arm_thickness"),
-        description=_("mowas2.prop.goh_arm_thickness.desc"),
+        name=_rna("mowas2.prop.goh_arm_thickness"),
+        description=_rna("mowas2.prop.goh_arm_thickness.desc"),
+        default=1.0, min=0.2, max=5.0, soft_min=0.7, soft_max=2.0,
+        precision=3, update=_mowas2_arm_thickness_preview_updated)
+    goh_hand_thickness: bpy.props.FloatProperty(
+        name=_rna("mowas2.prop.goh_hand_thickness"),
+        description=_rna("mowas2.prop.goh_hand_thickness.desc"),
+        default=1.0, min=0.2, max=5.0, soft_min=0.7, soft_max=2.0,
+        precision=3, update=_mowas2_arm_thickness_preview_updated)
+    goh_arm_thickness_include_hands: bpy.props.BoolProperty(
+        name=_("mowas2.prop.goh_arm_thickness_include_hands"),
+        description=_("mowas2.prop.goh_arm_thickness_include_hands.desc"),
+        default=True, options={'HIDDEN'}, update=_mowas2_setting_updated)
+    goh_upper_arm_thickness: bpy.props.FloatProperty(
+        name=_rna("mowas2.prop.goh_upper_arm_thickness"),
+        description=_rna("mowas2.prop.goh_upper_arm_thickness.desc"),
         default=1.0, min=0.2, max=5.0, soft_min=0.7, soft_max=2.0,
         precision=3, update=_mowas2_arm_thickness_preview_updated)
     # 锁骨/肩带区横向缩窄（二次元窄肩，方案 B）：<1 肩点内收，只改冻结
@@ -13050,11 +20837,80 @@ class MOWAS2_SceneProps(bpy.types.PropertyGroup):
         ),
         default='SKELETON', update=_mowas2_setting_updated)
     # 方案 C 窄肩系数：1.0 = 源骨骼实测肩宽；<1 更窄、>1 更宽。
+    goh_animation_shoulder_width: bpy.props.FloatProperty(
+        name=_("mowas2.prop.goh_animation_shoulder_width"),
+        description=_("mowas2.prop.goh_animation_shoulder_width.desc"),
+        default=STANDARD_MMD_ANIMATION_SHOULDER_WIDTH_DEFAULT,
+        min=0.70, max=1.10, soft_min=0.80, soft_max=1.0,
+        precision=3, update=_mowas2_setting_updated)
+    goh_standard_source_shoulder_width: bpy.props.FloatProperty(
+        name=_("ui.shoulder.width"),
+        description=_("ui.shoulder.width_desc"),
+        default=1.0, min=0.7, max=1.3, precision=3,
+        update=_mowas2_setting_updated)
     goh_shoulder_narrow_ratio: bpy.props.FloatProperty(
         name=_("mowas2.prop.goh_shoulder_narrow_ratio"),
         description=_("mowas2.prop.goh_shoulder_narrow_ratio.desc"),
-        default=0.96, min=0.5, max=1.5, soft_min=0.8, soft_max=1.2,
-        precision=3, update=_mowas2_setting_updated)
+        default=0.70, min=0.5, max=1.5, soft_min=0.55, soft_max=1.1,
+        precision=3, update=_mowas2_shoulder_inset_preview_updated)
+    # 肩头收拢（往内+略微向下）：把 deltoid 尖区 clavicle 权重转给 hand1。
+    goh_tip_tuck_amount: bpy.props.FloatProperty(
+        name=_("ui.shoulder.tuck"),
+        description=_("ui.shoulder.tuck_desc"),
+        default=0.35, min=0.0, max=1.0, soft_min=0.1, soft_max=0.6,
+        precision=3, update=_mowas2_shoulder_tune_updated)
+    goh_tip_tuck_keep: bpy.props.FloatProperty(
+        name=_("ui.shoulder.keep"),
+        description=_("ui.shoulder.keep_desc"),
+        default=0.45, min=0.0, max=0.95, soft_min=0.2, soft_max=0.7,
+        precision=3, update=_mowas2_shoulder_tune_updated)
+    goh_tip_tuck_h2_share: bpy.props.FloatProperty(
+        name=_("ui.shoulder.down"),
+        description=_("ui.shoulder.down_desc"),
+        default=0.30, min=0.0, max=1.0, soft_min=0.0, soft_max=0.6,
+        precision=3, update=_mowas2_shoulder_tune_updated)
+    # 肩背守卫：把肩背壳改投胸廓骨（而非更靠外的锁骨）的横向阈值。
+    # 越大越多肩背/三角肌根部改投胸廓骨，肩宽外扩越小（动作修复保留）。
+    goh_blade_guard_deep_medial: bpy.props.FloatProperty(
+        name=_("ui.shoulder.guard"),
+        description=_("ui.shoulder.guard_desc"),
+        default=0.75, min=0.30, max=0.90, soft_min=0.45, soft_max=0.85,
+        precision=3, update=_mowas2_shoulder_tune_updated)
+    # 肩带平滑缝宽：越大平滑覆盖越宽（cap 缝与 deltoid->shaft 缝都覆盖）。
+    goh_girdle_smooth_band: bpy.props.FloatProperty(
+        name=_("ui.shoulder.band"),
+        description=_("ui.shoulder.band_desc"),
+        default=0.28, min=0.05, max=0.60, soft_min=0.15, soft_max=0.45,
+        precision=3, update=_mowas2_shoulder_tune_updated)
+    # KK 肩颈骨线（骨架层）：源 cf_d_shoulder 抬向目标锁骨线的比例 + 胸骨补高。
+    # 改这三个会抬高 KK_SHOULDER_TUNE_VERSION → 下次对齐整体重导重烤才生效。
+    goh_kk_shoulder_pad_fraction: bpy.props.FloatProperty(
+        name=_("ui.shoulder.pad"),
+        description=_("ui.shoulder.pad_desc"),
+        default=0.32, min=0.0, max=1.0, soft_min=0.15, soft_max=0.60,
+        precision=3, update=_mowas2_kk_shoulder_line_updated)
+    goh_kk_chest_lift_scale: bpy.props.FloatProperty(
+        name=_("ui.shoulder.chest"),
+        description=_("ui.shoulder.chest_desc"),
+        default=0.60, min=0.0, max=1.0, soft_min=0.35, soft_max=0.90,
+        precision=3, update=_mowas2_kk_shoulder_line_updated)
+    goh_kk_shoulder_min_above_arm: bpy.props.FloatProperty(
+        name=_("ui.shoulder.min"),
+        description=_("ui.shoulder.min_desc"),
+        default=0.06, min=0.0, max=0.40, soft_min=0.0, soft_max=0.20,
+        precision=3, update=_mowas2_kk_shoulder_line_updated)
+    # 肩周圆润：对肩盖三角肌 {clavicle,hand1,hand2} 做宽域平滑，圆化外形轮廓。
+    # 与 girdle 的区别：girdle 只平滑"无主导骨"的缝，此通道连主导区一起平滑。
+    goh_shoulder_round_strength: bpy.props.FloatProperty(
+        name=_("ui.shoulder.round"),
+        description=_("ui.shoulder.round_desc"),
+        default=0.0, min=0.0, max=1.0, soft_min=0.0, soft_max=0.85,
+        precision=3, update=_mowas2_shoulder_tune_updated)
+    goh_shoulder_round_passes: bpy.props.IntProperty(
+        name=_("ui.shoulder.passes"),
+        description=_("ui.shoulder.passes_desc"),
+        default=3, min=0, max=8, soft_min=1, soft_max=5,
+        update=_mowas2_shoulder_tune_updated)
     # 方案 C 手链衔接：full=整链平移；blend=肩宽不动+前臂/手原GOH+上臂共线。
     goh_shoulder_attach: bpy.props.EnumProperty(
         name=_("mowas2.prop.goh_shoulder_attach"),
@@ -13099,6 +20955,16 @@ class MOWAS2_SceneProps(bpy.types.PropertyGroup):
         name=_("mowas2.prop.goh_finger_curl"),
         description=_("mowas2.prop.goh_finger_curl.desc"),
         default=False, update=_mowas2_setting_updated)
+    goh_hand_profile: bpy.props.EnumProperty(
+        name=_('goh.hand_profile.name'),
+        description=_('goh.hand_profile.desc'),
+        items=[
+            ('LEGACY', _('goh.hand_profile.legacy'), _('goh.hand_profile.legacy.desc')),
+            ('SOURCE', _('goh.hand_profile.source'), _('goh.hand_profile.source.desc')),
+            ('BALANCED', _('goh.hand_profile.balanced'), _('goh.hand_profile.balanced.desc')),
+            ('ANATOMICAL', _('goh.hand_profile.anatomical'), _('goh.hand_profile.anatomical.desc')),
+        ],
+        default='LEGACY', update=_mowas2_setting_updated)
     human_rest_duplicate_mesh: bpy.props.BoolProperty(
         name=_('mowas2.human_rest.duplicate'),
         description=_('mowas2.human_rest.duplicate.desc'),
@@ -13112,32 +20978,36 @@ class MOWAS2_SceneProps(bpy.types.PropertyGroup):
 
 class MOWAS2_OT_RefreshMMDPresetSnapshot(bpy.types.Operator):
     bl_idname = 'gem2.mowas2_refresh_mmd_preset_snapshot'
-    bl_label = 'Refresh MMD Snapshot'
-    bl_description = 'Re-read the selected live MMD Tools preset into the immutable scene snapshot'
+    bl_label = _("ui.preset.refresh")
+    bl_description = _("ui.preset.refresh_desc")
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        props = context.scene.mowas2_props
+        scene = context.scene
+        props = scene.mowas2_props
         try:
-            snapshot = mmd_import_preset_snapshot(props.mmd_import_preset)
-            snapshot = _store_mmd_import_snapshot(context.scene, snapshot)
+            _restore_mowas2_settings(scene, force=False)
+            snapshot = _effective_mmd_import_snapshot(scene, props, refresh=True)
             _persist_mowas2_settings(props)
         except Exception as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
+        if props.mmd_preset_warning:
+            self.report({'WARNING'}, props.mmd_preset_warning)
+            return {'FINISHED'}
         self.report(
-            {'INFO'}, 'Refreshed MMD snapshot: %s (%s)' % (
-                snapshot['preset'], snapshot['preset_sha256'] or 'built-in'))
+            {'INFO'}, _('ui.preset.refreshed', name=snapshot['preset'],
+                           hash=snapshot['preset_sha256'] or _('ui.confirm.builtin')))
         return {'FINISHED'}
 
 
 class MOWAS2_OT_SaveExportPreset(bpy.types.Operator):
     bl_idname = 'gem2.mowas2_save_export_preset'
-    bl_label = 'Save Named Preset'
-    bl_description = 'Save current import, route, export and adjustment settings'
+    bl_label = _("ui.preset.save")
+    bl_description = _("ui.preset.save_desc")
     bl_options = {'REGISTER'}
 
-    preset_name: bpy.props.StringProperty(name='Preset Name', maxlen=64)
+    preset_name: bpy.props.StringProperty(name=_("ui.preset.name"), maxlen=64)
 
     def invoke(self, context, event):
         selected = getattr(context.scene.mowas2_props,
@@ -13156,25 +21026,31 @@ class MOWAS2_OT_SaveExportPreset(bpy.types.Operator):
         except Exception as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        self.report({'INFO'}, 'Saved export preset: ' + name)
+        self.report({'INFO'}, _('ui.preset.saved', name=name))
         return {'FINISHED'}
 
 
 class MOWAS2_OT_LoadExportPreset(bpy.types.Operator):
     bl_idname = 'gem2.mowas2_load_export_preset'
-    bl_label = 'Load Named Preset'
-    bl_description = 'Apply the selected named export preset'
+    bl_label = _("ui.preset.load")
+    bl_description = _("ui.preset.load_desc")
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         global _mowas2_settings_restore_depth
         from .core import get_export_preset
         props = context.scene.mowas2_props
+        previous_geometry = {
+            name: getattr(props, name)
+            for name in _MOWAS2_PRESET_PROPS
+            if hasattr(props, name)
+        }
         name = str(props.named_export_preset)
         values = get_export_preset(name)
         if values is None:
-            self.report({'ERROR'}, 'Select an existing named preset')
+            self.report({'ERROR'}, _("ui.preset.none"))
             return {'CANCELLED'}
+        values = _migrate_hand_thickness_settings(values)
         migrated_mmd_snapshot = False
         try:
             if 'mmd_import_settings' in values:
@@ -13193,35 +21069,58 @@ class MOWAS2_OT_LoadExportPreset(bpy.types.Operator):
                 snapshot = mmd_import_preset_snapshot(_MMD_RECOMMENDED_PRESET)
                 migrated_mmd_snapshot = True
                 print('[MOWAS2] named preset MMD snapshot migrated:', unsafe_snapshot)
-            _store_mmd_import_snapshot(context.scene, snapshot)
+            _validate_named_export_preset(props, values)
         except Exception as exc:
-            self.report({'ERROR'}, 'Invalid MMD snapshot in preset: ' + str(exc))
+            self.report({'ERROR'}, _('ui.preset.invalid', error=str(exc)))
             return {'CANCELLED'}
+        snapshot_keys = (_MMD_SCENE_PRESET_KEY, _MMD_SCENE_SETTINGS_KEY,
+                         _MMD_SCENE_PATH_KEY, _MMD_SCENE_SHA256_KEY)
+        previous_snapshot = {key: context.scene.get(key) for key in snapshot_keys}
         _mowas2_settings_restore_depth += 1
         try:
+            _store_mmd_import_snapshot(context.scene, snapshot)
             for field in _MOWAS2_PRESET_PROPS:
                 if field not in values:
                     continue
-                try:
-                    value = values[field]
-                    if migrated_mmd_snapshot and field == 'mmd_import_preset':
-                        value = _MMD_RECOMMENDED_PRESET
-                    setattr(props, field, value)
-                except (AttributeError, TypeError, ValueError):
-                    print('[MOWAS2] ignored invalid preset setting %s=%r'
-                          % (field, values[field]))
+                value = values[field]
+                if migrated_mmd_snapshot and field == 'mmd_import_preset':
+                    value = _MMD_RECOMMENDED_PRESET
+                setattr(props, field, value)
             _apply_export_route(props, src=_resolved_route_source())
+        except Exception as exc:
+            # No live geometry replay has run yet. A late RNA failure still
+            # restores every control and the exact previous import snapshot.
+            recovery_errors = []
+            for field, value in previous_geometry.items():
+                try:
+                    setattr(props, field, value)
+                except Exception as error:
+                    recovery_errors.append(str(error))
+            for key, value in previous_snapshot.items():
+                try:
+                    if value is None:
+                        if key in context.scene:
+                            del context.scene[key]
+                    else:
+                        context.scene[key] = value
+                except Exception as error:
+                    recovery_errors.append(str(error))
+            message = str(exc)
+            if recovery_errors:
+                message += '; settings restoration incomplete: ' + '; '.join(recovery_errors)
+            self.report({'ERROR'}, _('ui.preset.invalid', error=message))
+            return {'CANCELLED'}
         finally:
             _mowas2_settings_restore_depth -= 1
-        _persist_mowas2_settings(props)
-        self.report({'INFO'}, 'Loaded export preset: ' + name)
+        _refresh_geometry_after_preset(props, context, previous_geometry)
+        self.report({'INFO'}, _('ui.preset.loaded', name=name))
         return {'FINISHED'}
 
 
 class MOWAS2_OT_DeleteExportPreset(bpy.types.Operator):
     bl_idname = 'gem2.mowas2_delete_export_preset'
-    bl_label = 'Delete Named Preset'
-    bl_description = 'Remove the selected named preset (does not alter current settings)'
+    bl_label = _("ui.preset.delete")
+    bl_description = _("ui.preset.delete_desc")
     bl_options = {'REGISTER'}
 
     def invoke(self, context, event):
@@ -13231,12 +21130,54 @@ class MOWAS2_OT_DeleteExportPreset(bpy.types.Operator):
         from .core import delete_export_preset
         props = context.scene.mowas2_props
         name = str(props.named_export_preset)
-        if name == '__NONE__' or not delete_export_preset(name):
-            self.report({'ERROR'}, 'Select an existing named preset')
+        try:
+            deleted = name != '__NONE__' and delete_export_preset(name)
+        except Exception as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        if not deleted:
+            self.report({'ERROR'}, _("ui.preset.none"))
             return {'CANCELLED'}
         props.named_export_preset = '__NONE__'
-        self.report({'INFO'}, 'Deleted export preset: ' + name)
+        self.report({'INFO'}, _('ui.preset.deleted', name=name))
         return {'FINISHED'}
+
+
+class MOWAS2_OT_FixTextures(bpy.types.Operator):
+    """Repair broken texture references in the current Blender scene."""
+
+    bl_idname = "gem2.mowas2_fix_textures"
+    bl_label = _("mowas2.op.fix_textures.label")
+    bl_description = _("mowas2.op.fix_textures.desc")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return True
+
+    def execute(self, context):
+        try:
+            model_dir = scene_model_dir(context.scene)
+            before = broken_texture_signature(unique=False, scene=context.scene)
+            summary = fix_scene_textures(
+                verbose=True, model_dir=model_dir, force=True,
+                scene=context.scene)
+            after = broken_texture_signature(unique=False, scene=context.scene)
+            self.report(
+                {'INFO'},
+                _("mowas2.info.fix_textures_done",
+                  detached=int(summary.get("detached", 0)),
+                  removed=int(summary.get("removed_images", 0)),
+                  resolved=len(summary.get("resolved", ()))
+                  + len(summary.get("fallbacks", ())),
+                  broken=len(before), remaining=len(after)))
+            return {'FINISHED'}
+        except Exception as error:  # noqa: BLE001 - report, never crash UI
+            import traceback
+            traceback.print_exc()
+            self.report(
+                {'ERROR'}, _("mowas2.err.fix_textures", error=error))
+            return {'CANCELLED'}
 
 
 class MOWAS2_OT_ImportPMX(bpy.types.Operator):
@@ -13252,8 +21193,9 @@ class MOWAS2_OT_ImportPMX(bpy.types.Operator):
     def invoke(self, context, event):
         _restore_mowas2_settings(context.scene, force=False)
         props = context.scene.mowas2_props
-        if props.pmx_path and os.path.isfile(props.pmx_path):
-            self.filepath = props.pmx_path
+        remembered = _normalized_pmx_path(props.pmx_path)
+        if remembered and os.path.isfile(remembered):
+            self.filepath = remembered
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
@@ -13261,6 +21203,10 @@ class MOWAS2_OT_ImportPMX(bpy.types.Operator):
         try:
             _restore_mowas2_settings(context.scene, force=False)
             if not self.filepath:
+                self.report({'ERROR'}, _("mowas2.err.select_pmx"))
+                return {'CANCELLED'}
+            self.filepath = _normalized_pmx_path(self.filepath)
+            if not self.filepath or not os.path.isfile(self.filepath):
                 self.report({'ERROR'}, _("mowas2.err.select_pmx"))
                 return {'CANCELLED'}
             props = context.scene.mowas2_props
@@ -13276,6 +21222,8 @@ class MOWAS2_OT_ImportPMX(bpy.types.Operator):
                              file=os.path.basename(self.filepath),
                              arm=arm.name, mesh=mesh.name)
             self.report({'INFO'}, props.report)
+            if props.mmd_preset_warning:
+                self.report({'WARNING'}, props.mmd_preset_warning)
             return {'FINISHED'}
         except Exception as e:
             import traceback
@@ -13442,6 +21390,7 @@ class MOWAS2_OT_HumanRestExport(bpy.types.Operator):
             if not destination:
                 raise RuntimeError('Destination armature lacks gem2_mdl_path')
             route = _infer_export_route(destination)
+            summary = {}
             out = export_all(
                 mesh, target, props.output_dir,
                 skin_name=props.skin_name or 'skin',
@@ -13450,9 +21399,12 @@ class MOWAS2_OT_HumanRestExport(bpy.types.Operator):
                 toon_shader=props.toon_shader,
                 export_route=route,
                 auto_split_over_limit=props.auto_split_over_limit,
-                split_record_limit=props.split_record_limit)
+                split_record_limit=props.split_record_limit,
+                _summary=summary)
             props.report = _('mowas2.info.export_done', dir=out)
             self.report({'INFO'}, props.report)
+            from .export_options import report_asset_summary
+            report_asset_summary(self, summary)
             return {'FINISHED'}
         except Exception as exc:
             import traceback
@@ -13521,6 +21473,10 @@ class MOWAS2_OT_AlignOnly(bpy.types.Operator):
                               pmx_path=props.pmx_path)
             props.report = _("mowas2.info.align_done", snap=snap)
             self.report({'INFO'}, props.report)
+            mesh = resolve_scene()[2]
+            _report_arm_skinning_warnings(self, json.loads(
+                mesh.get('mowas2_continuous_arm_report', '{}')), props,
+                thickness=json.loads(mesh.get('mowas2_arm_thickness_details', '{}')))
             return {'FINISHED'}
         except Exception as e:
             import traceback
@@ -13537,39 +21493,44 @@ class MOWAS2_OT_FullPipeline(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def invoke(self, context, event):
-        _restore_mowas2_settings(context.scene, force=False)
-        _apply_export_route(
-            context.scene.mowas2_props, src=_resolved_route_source())
-        return context.window_manager.invoke_props_dialog(self, width=760)
+        return _invoke_pipeline_operator(self, context)
 
     def draw(self, context):
         _draw_pipeline_confirmation(self.layout, context.scene.mowas2_props)
 
     def execute(self, context):
-        try:
-            _restore_mowas2_settings(context.scene, force=False)
-            props = context.scene.mowas2_props
-            _apply_export_route(props, src=_resolved_route_source())
-            out = run_full(props.output_dir, props.ground_z,
-                           protect_face=props.protect_face,
-                           protect_tight=props.protect_tight,
-                           enable_decimate=props.enable_decimate,
-                           skin_name=props.skin_name or 'skin',
-                           pmx_path=props.pmx_path,
-                           texture_format=props.texture_format,
-                           nvtt_path=props.nvtt_path or None,
-                           toon_shader=props.toon_shader,
-                           export_route=props.export_route,
-                           auto_split_over_limit=props.auto_split_over_limit,
-                           split_record_limit=props.split_record_limit)
-            props.report = _("mowas2.info.export_done", dir=out)
-            self.report({'INFO'}, props.report)
-            return {'FINISHED'}
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            self.report({'ERROR'}, _("mowas2.err.pipeline_failed", error=e))
-            return {'CANCELLED'}
+        return _execute_pipeline_operator(
+            self, context, 'mowas2.info.export_done', 'mowas2.err.pipeline_failed')
+
+
+def _automation_panel_state(context):
+    """Show the objects the runner resolves, without failing an incomplete UI."""
+    src = tgt = mesh = None
+    error = ''
+    try:
+        src, tgt, mesh, _root = resolve_scene()
+    except Exception as exc:
+        error = str(exc)
+        arms = [obj for obj in context.scene.objects
+                if obj.type == 'ARMATURE' and not _is_hs2_pipeline_object(obj)]
+        sources = [obj for obj in arms if not obj.get('gem2_world_mats')]
+        targets = [obj for obj in arms if obj.get('gem2_world_mats')
+                   and not obj.get('gem2_narrow_shoulder')]
+        # A source-only import is a normal intermediate stage. Do not invent
+        # an object choice when several unrelated rigs are present.
+        src = sources[0] if len(sources) == 1 else None
+        tgt = targets[0] if len(targets) == 1 else None
+    if src is tgt:
+        src = None
+    mode = str(mesh.get('mowas2_source_mode', '') or '') if mesh is not None else ''
+    if mode not in {'mmd', 'kk'} and src is not None:
+        # Match detect_source_mode's source-only namespace test without
+        # emitting its diagnostic log on every panel redraw.
+        names = [bone.name.casefold() for bone in src.data.bones]
+        mode = ('kk' if (sum(name.startswith('cf_') for name in names) >= 6
+                         or sum(name.startswith('cf_s_') for name in names) >= 3)
+                else 'mmd')
+    return src, tgt, mesh, mode, error
 
 
 class MOWAS2_PT_Panel(bpy.types.Panel):
@@ -13587,54 +21548,43 @@ class MOWAS2_PT_Panel(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        _restore_mowas2_settings(context.scene, force=False)
         props = context.scene.mowas2_props
+        _defer_mowas2_settings_restore(props)
 
         box = layout.box()
         box.label(text=_("mowas2.panel.intro"), icon='MOD_ARMATURE')
         box.label(text=_("mowas2.panel.summary1"), icon='DOT')
         box.label(text=_("mowas2.panel.summary2"), icon='DOT')
         box.prop(props, "remember_settings", icon='PREFERENCES')
-        box.prop(props, "named_export_preset", text="Preset")
+        box.prop(props, "named_export_preset")
         row = box.row(align=True)
-        row.operator('gem2.mowas2_load_export_preset', text='Load', icon='IMPORT')
-        row.operator('gem2.mowas2_save_export_preset', text='Save As', icon='ADD')
+        row.operator('gem2.mowas2_load_export_preset', text=_("ui.preset.load_button"), icon='IMPORT')
+        row.operator('gem2.mowas2_save_export_preset', text=_("ui.preset.save_button"), icon='ADD')
         delete_row = row.row(align=True)
         delete_row.enabled = props.named_export_preset != '__NONE__'
         delete_row.operator('gem2.mowas2_delete_export_preset', text='', icon='TRASH')
 
         # 场景状态
-        arms = [o for o in context.scene.objects if o.type == 'ARMATURE']
-        src = None
-        tgt = None
-        if arms:
-            tgt = next((a for a in arms if a.get('gem2_world_mats')), None)
-            src = next((a for a in arms if a != tgt), None) if tgt else None
+        src, tgt, _mesh, _mode, state_error = _automation_panel_state(context)
         status = _("mowas2.scene.status",
                     src=src.name if src else _("mowas2.scene.not_imported"),
                     tgt=tgt.name if tgt else _("mowas2.scene.not_built"))
         box = layout.box()
         box.label(text=_("mowas2.scene.label"), icon='SCENE_DATA')
         box.label(text=status, icon='INFO')
-
-        # Existing GEM2 human rest conversion is intentionally separate from
-        # the PMX alignment workflow.
-        box = layout.box()
-        box.label(text=_('mowas2.human_rest.label'), icon='ARMATURE_DATA')
-        box.label(text=_('mowas2.human_rest.desc'), icon='LOCKED')
-        box.operator('gem2.mowas2_human_rest_convert',
-                     text=_('mowas2.human_rest.convert.label'), icon='BONE_DATA')
-        box.operator('gem2.mowas2_human_rest_export',
-                     text=_('mowas2.human_rest.converted_export.label'),
-                     icon='EXPORT')
+        if state_error:
+            box.label(text=_('mowas2.panel.state_unresolved',
+                             error=state_error), icon='INFO')
 
         # 1. 导入 PMX
         box = layout.box()
         box.label(text=_("mowas2.step1.label"), icon='IMPORT')
         preset_row = box.row(align=True)
-        preset_row.prop(props, "mmd_import_preset", text="MMD Preset")
+        preset_row.prop(props, "mmd_import_preset")
         preset_row.operator(
             'gem2.mowas2_refresh_mmd_preset_snapshot', text='', icon='FILE_REFRESH')
+        if props.mmd_preset_warning:
+            box.label(text=props.mmd_preset_warning, icon='INFO')
         box.prop(props, "pmx_path", text="")
         box.operator("gem2.mowas2_import_pmx", text=_("mowas2.step1.import"),
                      icon='FILE_TICK')
@@ -13677,6 +21627,8 @@ class MOWAS2_PT_Panel(bpy.types.Panel):
             box.label(text=_("mowas2.status.entity_invalid"), icon='ERROR')
         box.prop(props, "output_dir", text=_("mowas2.step4.output_dir"))
         box.prop(props, "texture_format", expand=True)
+        box.prop(props, "source_normal_encoding")
+        box.operator("gem2.bind_source_pmx", icon='FILE_REFRESH')
         if props.texture_format == 'DDS':
             box.prop(props, "nvtt_path", text="NVTT")
             try:
@@ -13688,7 +21640,7 @@ class MOWAS2_PT_Panel(bpy.types.Panel):
         toon_row.enabled = props.export_route != 'MOWAS2'
         toon_row.prop(props, "toon_shader")
         if props.export_route == 'MOWAS2':
-            box.label(text="ToonShader is always disabled for MOWAS2", icon='LOCKED')
+            box.label(text=_("ui.confirm.mow"), icon='LOCKED')
         if props.toon_shader and props.export_route != 'MOWAS2':
             toon_root = _find_toon_shader_root()
             if toon_root:
@@ -13704,28 +21656,49 @@ class MOWAS2_PT_Panel(bpy.types.Panel):
         run_row.operator("gem2.mowas2_full_pipeline",
                          text=_("mowas2.step4.run"), icon='PLAY')
 
-        # 已由 Blender 导入的 FBX/OBJ/glTF 等模型直接走格式无关拆分导出。
-        box = layout.box()
-        box.label(text=_("mowas2.generic_export.label"), icon='MESH_DATA')
-        box.prop(props, "split_record_limit")
-        generic_row = box.row(align=True)
-        preflight = generic_row.operator(
-            "gem2.multipart_preflight",
-            text=_("mowas2.generic_export.preflight"), icon='VIEWZOOM')
-        preflight.record_limit = props.split_record_limit
-        generic_export = generic_row.operator(
-            "export_scene.gem2_multipart",
-            text=_("mowas2.generic_export.run"), icon='EXPORT')
-        generic_export.record_limit = props.split_record_limit
+        if props.report:
+            box = layout.box()
+            box.label(text=_("mowas2.recent.label"), icon='INFO')
+            for line in props.report.split('\n'):
+                box.label(text=line, icon='DOT')
+
+
+class MOWAS2_PT_Advanced(bpy.types.Panel):
+    bl_label = _("mowas2.advanced.label")
+    bl_idname = "MOWAS2_PT_advanced"
+    bl_parent_id = "MOWAS2_PT_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "GOH"
+    bl_order = 10
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.mowas2_props
+        _defer_mowas2_settings_restore(props)
+        _src, tgt, mesh, source_mode, _error = _automation_panel_state(context)
+        from .goh_hand_profile import effective_profile
+        hand_profile = effective_profile(
+            props.export_route, props.goh_hand_split, props.goh_hand_profile)
 
         # 高级
         box = layout.box()
-        box.label(text=_("mowas2.advanced.label"), icon='SETTINGS')
+        box.label(text=_('mowas2.panel.align_settings_hint'), icon='INFO')
         box.prop(props, "ground_z")
         # GOH 版: 手部分指开关 (GFA 分指默认; 可切回 MOWAS2 单骨)
         box.prop(props, "goh_hand_split")
         # v10: 长臂模板 + 源骨骼分段缩放 (默认 True)
-        box.prop(props, "goh_gfa_longarm")
+        longarm_row = box.row()
+        target_lengths_required = (source_mode == 'kk'
+                                   or _target_is_long_arm_rest(tgt))
+        longarm_row.enabled = (props.export_route != 'MOWAS2'
+                               and not target_lengths_required)
+        longarm_row.prop(props, "goh_gfa_longarm")
+        if target_lengths_required:
+            box.label(text=_('mowas2.panel.target_lengths_hint'), icon='LOCKED')
+        elif props.export_route == 'MOWAS2':
+            box.label(text=_('mowas2.panel.mowas2_lengths_hint'), icon='LOCKED')
         # 可选头部比例修正（默认关闭；倍率可按模型微调）
         box.prop(props, "goh_enlarge_head")
         row = box.row()
@@ -13736,38 +21709,95 @@ class MOWAS2_PT_Panel(bpy.types.Panel):
         row.prop(props, "goh_head_neck_follow", slider=True)
         # GOH 原生透明材质对照开关；GFA Eyes+/eyeblend 独立遵循 opaque 契约。
         box.prop(props, "goh_alpha_test")
+        box.prop(props, "goh_face_decal_cutout")
+        close = box.box()
+        close.label(text=_("mowas2.close_fit.label"), icon='MOD_SOLIDIFY')
+        close.prop(props, "close_fit_enable")
+        close.prop(props, "close_fit_sheer")
+        close.label(text=_('mowas2.panel.close_fit_manual_hint'), icon='INFO')
+        sub = close.column()
+        sub.prop(props, "close_fit_copy_weights")
+        sub.prop(props, "close_fit_reorder")
+        sub.prop(props, "close_fit_contain")
+        contain_row = sub.row()
+        contain_row.enabled = bool(props.close_fit_contain)
+        contain_row.prop(props, "close_fit_contain_clearance")
+        sub.prop(props, "close_fit_inflate")
+        dist_row = sub.row()
+        dist_row.enabled = bool(props.close_fit_inflate)
+        dist_row.prop(props, "close_fit_inflate_distance")
+        close.operator("gem2.mowas2_close_fit",
+                       text=_("mowas2.close_fit.op.label"), icon='MODIFIER_ON')
         box.prop(props, "goh_fix_pupil_depth")
         row = box.row()
         row.enabled = bool(props.goh_fix_pupil_depth)
         row.prop(props, "goh_pupil_clearance")
         # UpperBody2 权重最终进入目标 ik_updown；倍率改动会在再次对齐时
         # 从原 PMX 重建，避免在冻结网格上累计缩放。
+        if source_mode == 'mmd':
+            torso = box.box()
+            torso.label(text=_("ui.panel.torso"))
+            torso.prop(props, "goh_standard_torso_mode")
+            sub = torso.column()
+            sub.enabled = props.goh_standard_torso_mode != 'OFF'
+            sub.prop(props, "goh_standard_torso_bulk", slider=True)
+            torso.prop(props, "goh_standard_torso_lift")
+            row = torso.row()
+            row.enabled = props.goh_standard_torso_lift
+            row.prop(props, "goh_standard_torso_lift_strength", slider=True)
+            torso.label(text=_("ui.panel.torso_hint"))
         box.prop(props, "goh_ik_updown_scale")
         row = box.row()
         row.enabled = bool(props.goh_ik_updown_scale)
         row.prop(props, "goh_ik_updown_multiplier")
         # foot1 上腿根间距与整臂间距支持冻结后即时、可逆预览。
-        box.label(text=_("mowas2.prop.leg_outward_label"))
-        box.prop(props, "goh_foot1_spacing")
-        box.prop(props, "goh_thigh_width")
-        box.prop(props, "goh_calf_width")
-        box.label(text=_("mowas2.prop.leg_thickness_label"))
-        box.prop(props, "goh_hip_thickness")
-        box.prop(props, "goh_thigh_thickness")
-        box.prop(props, "goh_calf_thickness")
+        from .goh_pipeline import lower_body_shape_policy, GOH_NARROW_LOWER_BODY_POLICY
+        preserve_lower = (lower_body_shape_policy(
+            props.export_route, props.goh_shoulder_mode) == GOH_NARROW_LOWER_BODY_POLICY)
+        if preserve_lower:
+            box.label(text=_("ui.panel.narrow_lower_preserve"), icon='LOCKED')
+        legs = box.column()
+        outward = legs.column()
+        outward.enabled = not preserve_lower
+        outward.label(text=_("mowas2.prop.leg_outward_label"))
+        outward.prop(props, "goh_foot1_spacing")
+        outward.prop(props, "goh_thigh_width")
+        outward.prop(props, "goh_calf_width")
+        legs.label(text=_("mowas2.prop.leg_thickness_label"))
+        hip = legs.row()
+        hip.enabled = not preserve_lower
+        hip.prop(props, "goh_hip_thickness")
+        legs.prop(props, "goh_thigh_thickness")
+        legs.prop(props, "goh_calf_thickness")
+        if preserve_lower:
+            legs.label(text=_("ui.panel.safe_leg_radius_hint"), icon='INFO')
         box.prop(props, "goh_arm_span_scale", slider=True)
         box.prop(props, "goh_arm_thickness")
+        box.prop(props, "goh_hand_thickness")
+        box.prop(props, "goh_upper_arm_thickness")
         # 肩宽：默认方案 C。方案 B 的几何内收只在 GEOMETRY 下出现，避免叠两次。
+        if source_mode == 'mmd':
+            box.prop(props, "goh_standard_source_shoulder_width", slider=True)
+            box.prop(props, "goh_animation_shoulder_width", slider=True)
         box.prop(props, "goh_shoulder_mode")
         row = box.row()
         row.enabled = (props.goh_shoulder_mode == 'SKELETON')
-        row.prop(props, "goh_shoulder_narrow_ratio")
+        row.prop(props, "goh_shoulder_narrow_ratio", slider=True)
+        box.label(text=_("ui.panel.shoulder_hint"))
         row2 = box.row()
         row2.enabled = (props.goh_shoulder_mode == 'SKELETON')
         row2.prop(props, "goh_shoulder_attach", expand=True)
         inset_row = box.row()
         inset_row.enabled = (props.goh_shoulder_mode == 'GEOMETRY')
         inset_row.prop(props, "goh_shoulder_inset", slider=True)
+        # Source shoulder weights now replace the legacy weight-tuning controls.
+        # KK 肩颈骨线抬升（骨架层）：改后需下次对齐整体重导重烤才生效。
+        if source_mode == 'kk':
+            line = box.box()
+            line.label(text=_("ui.panel.line"), icon='BONE_DATA')
+            line.prop(props, "goh_kk_shoulder_pad_fraction", slider=True)
+            line.prop(props, "goh_kk_chest_lift_scale", slider=True)
+            line.prop(props, "goh_kk_shoulder_min_above_arm", slider=True)
         # 脚部尺寸可调：>1 放大脚/鞋（贴地不陷），<1 收窄。
         box.prop(props, "goh_foot_scale")
         # 腰腹 IK 合并：缓解大角度弯腰时腰腹被 ik_leftright/ik_updown 拉开。
@@ -13776,10 +21806,26 @@ class MOWAS2_PT_Panel(bpy.types.Panel):
         row.enabled = bool(props.goh_torso_ik_merge)
         row.prop(props, "goh_iklr_keep")
         # 手掌链钳制与 GF2 腕锚几何复位。
-        box.prop(props, "goh_hand_clamp")
-        box.prop(props, "goh_wrist_stitch")
+        if source_mode == 'kk':
+            box.prop(props, "goh_hand_clamp")
+        legacy_wrist = (mesh is not None and (
+            int(mesh.get('mowas2_wrist_stitch_version', 0)) == 1
+            or (bool(mesh.get('mowas2_frozen'))
+                and not mesh.get('gem2_narrow_shoulder_mesh')
+                and int(mesh.get('mowas2_forearm_retarget_version', 0)) < 1)))
+        if legacy_wrist:
+            box.prop(props, "goh_wrist_stitch")
         # MMD 手指内握：默认关闭（部分模型 40° 卷曲会外翻）。
-        box.prop(props, "goh_finger_curl")
+        if source_mode == 'mmd':
+            hand_row = box.row()
+            hand_row.enabled = bool(props.goh_hand_split and hand_profile == 'LEGACY')
+            hand_row.prop(props, "goh_finger_curl")
+        if props.export_route == 'GOH':
+            hand_row = box.row()
+            hand_row.enabled = bool(props.goh_hand_split)
+            hand_row.prop(props, "goh_hand_profile")
+            if hand_profile != 'LEGACY':
+                box.label(text=_('goh.hand_profile.rebuild'), icon='INFO')
         # E6.19: 减面保护开关 (默认开启)
         sub = box.box()
         sub.label(text=_("mowas2.advanced.protection"), icon='MOD_DECIM')
@@ -13788,39 +21834,142 @@ class MOWAS2_PT_Panel(bpy.types.Panel):
             props.export_route in {'GOH', 'MOWAS2', 'CUSTOM'})
         split_row.prop(props, "auto_split_over_limit")
         limit_row = sub.row()
-        limit_row.enabled = bool(
-            props.auto_split_over_limit
-            and props.export_route in {'GOH', 'MOWAS2', 'CUSTOM'})
+        # This one field also configures the independent generic exporter.
         limit_row.prop(props, "split_record_limit")
+        sub.label(text=_('mowas2.panel.record_limit_shared'), icon='INFO')
         sub.prop(props, "enable_decimate")
-        sub.prop(props, "protect_face")
-        sub.prop(props, "protect_tight")
+        protections = sub.column()
+        protections.enabled = bool(props.enable_decimate)
+        protections.prop(props, "protect_face")
+        protections.prop(props, "protect_tight")
+
+
+class MOWAS2_PT_HumanRest(bpy.types.Panel):
+    bl_label = _('mowas2.human_rest.label')
+    bl_idname = "MOWAS2_PT_human_rest"
+    bl_parent_id = "MOWAS2_PT_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "GOH"
+    bl_order = 20
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text=_('mowas2.human_rest.desc'), icon='LOCKED')
+        layout.operator('gem2.mowas2_human_rest_convert',
+                        text=_('mowas2.human_rest.convert.label'), icon='BONE_DATA')
+        layout.operator('gem2.mowas2_human_rest_export',
+                        text=_('mowas2.human_rest.converted_export.label'),
+                        icon='EXPORT')
+
+
+class MOWAS2_PT_GenericExport(bpy.types.Panel):
+    bl_label = _("mowas2.generic_export.label")
+    bl_idname = "MOWAS2_PT_generic_export"
+    bl_parent_id = "MOWAS2_PT_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "GOH"
+    bl_order = 30
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        props = context.scene.mowas2_props
+        _defer_mowas2_settings_restore(props)
+        layout = self.layout
+        label = props.bl_rna.properties['split_record_limit'].name
+        layout.label(text='%s: %d' % (label, props.split_record_limit), icon='INFO')
+        layout.label(text=_('mowas2.panel.record_limit_shared'), icon='SETTINGS')
+        from .export_options import copy_scene_options, draw_source_info, draw_target_options
+        layout.prop(props, 'export_highest_lod_only', text=_('export_assets.highest_only'))
+        draw_target_options(layout, props, target_property='native_export_target')
+        layout.label(text=_('export_assets.complete_references'), icon='LINKED')
+        draw_source_info(layout, context, props)
+        generic_row = layout.row(align=True)
+        preflight = generic_row.operator(
+            "gem2.multipart_preflight",
+            text=_("mowas2.generic_export.preflight"), icon='VIEWZOOM')
+        preflight.record_limit = props.split_record_limit
+        preflight.export_object_type = props.export_object_type
+        generic_export = generic_row.operator(
+            "export_scene.gem2_multipart",
+            text=_("mowas2.generic_export.run"), icon='EXPORT')
+        generic_export.record_limit = props.split_record_limit
+        copy_scene_options(props, generic_export)
+
+
+class MOWAS2_PT_TextureTools(bpy.types.Panel):
+    bl_label = _('mowas2.texturefix.label')
+    bl_idname = "MOWAS2_PT_texture_tools"
+    bl_parent_id = "MOWAS2_PT_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "GOH"
+    bl_order = 40
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        self.layout.prop(context.scene.mowas2_props, 'auto_fix_textures')
+        self.layout.operator('gem2.mowas2_fix_textures',
+                             text=_('mowas2.op.fix_textures.label'),
+                             icon='FILE_REFRESH')
+
+
+class MOWAS2_PT_Vehicles(bpy.types.Panel):
+    bl_label = _("mowas2.vehicle.label")
+    bl_idname = "MOWAS2_PT_vehicles"
+    bl_parent_id = "MOWAS2_PT_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "GOH"
+    bl_order = 50
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.mowas2_props
+        from .export_options import copy_scene_options, draw_source_info, draw_target_options
+        layout.prop(props, 'export_highest_lod_only', text=_('export_assets.highest_only'))
+        draw_target_options(layout, props, target_property='native_export_target')
+        layout.label(text=_('export_assets.vehicle_edits'), icon='INFO')
+        layout.label(text=_('export_assets.vehicle_limits'), icon='DOT')
+        draw_source_info(layout, context, props, folder=True)
 
         # 载具 (vehicle)
-        box = layout.box()
-        box.label(text=_("mowas2.vehicle.label"), icon='OPTIONS')
+        box = layout.column()
         box.label(text=_("mowas2.vehicle.desc"), icon='DOT')
         box.operator("gem2.mowas2_import_vehicle_folder",
                      text=_("mowas2.vehicle.import"), icon='FILE_FOLDER')
-        box.operator("gem2.mowas2_export_vehicle_folder",
-                     text=_("mowas2.vehicle.export"), icon='EXPORT')
-        box.operator("gem2.export_vehicle_to_mowas2",
-                     text=_("mowas2.vehicle.export_mowas2"), icon='EXPORT')
-        box.operator("gem2.export_vehicle_to_goh",
-                     text=_("mowas2.vehicle.export_goh"), icon='EXPORT')
+        for identifier, key in (("gem2.mowas2_export_vehicle_folder", "mowas2.vehicle.export"),
+                                ("gem2.export_vehicle_to_mowas2", "mowas2.vehicle.export_mowas2"),
+                                ("gem2.export_vehicle_to_goh", "mowas2.vehicle.export_goh")):
+            export = box.operator(identifier, text=_(key), icon='EXPORT')
+            copy_scene_options(props, export)
 
+        box.operator('gem2.export_vehicle_only_mdl', text=_('mdl_only.export'), icon='EXPORT')
+
+
+class MOWAS2_PT_AnimationAssets(bpy.types.Panel):
+    bl_label = _("anm.extract_goh.label")
+    bl_idname = "MOWAS2_PT_animation_assets"
+    bl_parent_id = "MOWAS2_PT_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "GOH"
+    bl_order = 60
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
         # GOH 动画 (2026-08-18): 从 properties.pak 提取 .anm 测试模型
-        box = layout.box()
-        box.label(text=_("anm.extract_goh.label"), icon='PLAY')
-        box.operator("gem2.extract_goh_anm",
-                     text=_("anm.extract_goh.label"), icon='FILE_ARCHIVE')
+        self.layout.operator("gem2.extract_goh_anm",
+                             text=_("anm.extract_goh.label"), icon='FILE_ARCHIVE')
 
-        if props.report:
-            box = layout.box()
-            box.label(text=_("mowas2.recent.label"), icon='INFO')
-            for line in props.report.split('\n'):
-                box.label(text=line, icon='DOT')
 
+from .export_options import export_properties as _asset_export_properties
+MOWAS2_SceneProps.__annotations__.update(_asset_export_properties(
+    update=_mowas2_setting_updated, target_property='native_export_target'))
+from .close_fit import CLASSES as _CLOSE_FIT_CLASSES
 
 CLASSES = (MOWAS2_OT_AutoPipeline,
            MOWAS2_OT_RefreshMMDPresetSnapshot,
@@ -13828,13 +21977,40 @@ CLASSES = (MOWAS2_OT_AutoPipeline,
            MOWAS2_OT_LoadExportPreset,
            MOWAS2_OT_DeleteExportPreset,
            MOWAS2_OT_ImportPMX,
+           MOWAS2_OT_FixTextures,
            MOWAS2_OT_HumanRestConvert,
            MOWAS2_OT_HumanRestExport,
            MOWAS2_OT_BuildTarget,
            MOWAS2_OT_AlignOnly,
            MOWAS2_OT_FullPipeline,
            MOWAS2_PT_Panel,
-           MOWAS2_SceneProps)
+           MOWAS2_PT_Advanced,
+           MOWAS2_PT_HumanRest,
+           MOWAS2_PT_GenericExport,
+           MOWAS2_PT_TextureTools,
+           MOWAS2_PT_Vehicles,
+           MOWAS2_PT_AnimationAssets,
+           MOWAS2_SceneProps) + _CLOSE_FIT_CLASSES
+
+
+def _thickness_translation_dictionary():
+    prefixes = ('mowas2.prop.goh_arm_thickness', 'mowas2.prop.goh_hand_thickness',
+                'mowas2.prop.goh_upper_arm_thickness')
+    english = _load_locale('en')
+    locales = {'en_US': 'en', 'en_GB': 'en', 'zh_HANS': 'zh',
+               'zh_CN': 'zh', 'ru_RU': 'ru', 'uk_UA': 'uk'}
+    return {locale: {('*', value): _locale_text(key, language)
+                     for key, value in english.items() if key.startswith(prefixes)}
+            for locale, language in locales.items()}
+
+
+def unregister_runtime():
+    _remove_mowas2_settings_handlers()
+    uninstall_texture_guard()
+    try:
+        bpy.app.translations.unregister(__name__)
+    except (RuntimeError, ValueError):
+        pass
 
 
 def register():
@@ -13847,11 +22023,16 @@ def register():
         pass
     registered = []
     try:
+        bpy.app.translations.register(__name__, _thickness_translation_dictionary())
         for cls in CLASSES:
             bpy.utils.register_class(cls)
             registered.append(cls)
         bpy.types.Scene.mowas2_props = bpy.props.PointerProperty(
             type=MOWAS2_SceneProps, options={'SKIP_SAVE'})
+        # Keep texture repair attached to the add-on lifecycle.  Without this
+        # call the guard implementation existed but no import path ever
+        # installed its depsgraph handler or mmd_tools patch.
+        install_texture_guard()
         _register_mowas2_settings_handlers()
         # During Blender startup add-ons register while bpy.data is _RestrictData.
         # load_post restores settings once Scene data is available; manual enabling
@@ -13863,7 +22044,7 @@ def register():
         else:
             _restore_all_mowas2_settings(force=True)
     except Exception:
-        _remove_mowas2_settings_handlers()
+        unregister_runtime()
         try:
             del bpy.types.Scene.mowas2_props
         except Exception:
@@ -13877,7 +22058,7 @@ def register():
 
 
 def unregister():
-    _remove_mowas2_settings_handlers()
+    unregister_runtime()
     try:
         del bpy.types.Scene.mowas2_props
     except Exception:

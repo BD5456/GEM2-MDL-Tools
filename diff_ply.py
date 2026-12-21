@@ -9,6 +9,11 @@ import sys
 import math
 import os
 
+if __package__:
+    from .i18n import _
+else:
+    from i18n import _
+
 def read_ply_vertices(filepath):
     """读取 GEM2 PLY 的顶点位置和权重"""
     with open(filepath, 'rb') as f:
@@ -24,7 +29,7 @@ def read_ply_vertices(filepath):
     if skin_pos != -1:
         pos = skin_pos + 4
         bc = struct.unpack_from('<I', data, pos)[0]; pos += 4
-        for _ in range(bc):
+        for _bone in range(bc):
             nl = data[pos]; pos += 1 + nl
 
     # 跳过 MESH 块，找到 VERT

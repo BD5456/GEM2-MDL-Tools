@@ -6,15 +6,28 @@ in GOH's vehicle property chain. This module rebuilds a conservative DEF using
 only calls verified in the installed GOH properties.pak and stock vehicle DEFs.
 """
 
-import codecs
 import hashlib
 import json
 import os
 import re
 import shutil
 
+from .engine_text import code_mask as _code_mask, matching_brace as _matching_brace
+from .entity_resources import classify_entity_definition, decode_def_bytes, find_source_entity_def
 
 TARGET_GOH = 'GOH'
+
+
+class UnsupportedVehicleResource(ValueError):
+    """A normal preflight refusal that the Blender operator can localize."""
+
+    def __init__(self, category, kind):
+        self.category = category
+        self.vehicle_kind = kind
+        super().__init__(
+            'Vanilla GOH tank DEF rebuild requires a confirmed tracked vehicle; '
+            'got %s/%s. Use complete resource export to retain the source DEF.'
+            % (category, kind))
 
 # Verified in GOH 1.065.1 properties.pak and stock -vehicle.pak DEF files.
 VANILLA_CALLS = {
@@ -55,70 +68,7 @@ def _sha256(data):
 def _decode_file(path):
     with open(path, 'rb') as handle:
         raw = handle.read()
-    has_bom = raw.startswith(codecs.BOM_UTF8)
-    payload = raw[len(codecs.BOM_UTF8):] if has_bom else raw
-    return payload.decode('utf-8', errors='surrogateescape'), raw
-
-
-def _code_mask(text):
-    code = bytearray(b'\x01') * len(text)
-    in_string = False
-    in_comment = False
-    escaped = False
-    for index, char in enumerate(text):
-        if in_comment:
-            code[index] = 0
-            if char in '\r\n':
-                in_comment = False
-            continue
-        if in_string:
-            code[index] = 0
-            if escaped:
-                escaped = False
-            elif char == '\\':
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == ';':
-            code[index] = 0
-            in_comment = True
-        elif char == '"':
-            code[index] = 0
-            in_string = True
-    return code
-
-
-def _matching_brace(text, start):
-    depth = 0
-    in_string = False
-    in_comment = False
-    escaped = False
-    for index in range(start, len(text)):
-        char = text[index]
-        if in_comment:
-            if char in '\r\n':
-                in_comment = False
-            continue
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == '\\':
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == ';':
-            in_comment = True
-        elif char == '"':
-            in_string = True
-        elif char == '{':
-            depth += 1
-        elif char == '}':
-            depth -= 1
-            if depth == 0:
-                return index
-    return -1
+    return decode_def_bytes(raw)[0], raw
 
 
 def _validate_structure(text):
@@ -151,7 +101,9 @@ def _named_blocks(text, pattern):
 
 
 def _float_value(text, pattern, default):
-    match = re.search(pattern, text, re.IGNORECASE | re.DOTALL)
+    mask = _code_mask(text)
+    match = next((match for match in re.finditer(pattern, text, re.IGNORECASE | re.DOTALL)
+                  if mask[match.start()]), None)
     if not match:
         return float(default)
     try:
@@ -168,8 +120,10 @@ def _normalized_volume_name(name):
 def _source_thicknesses(def_text):
     values = {}
     for name, block in _named_blocks(def_text, _VOLUME_RE):
-        match = re.search(r'\{\s*thickness\s+([0-9]+(?:\.[0-9]+)?)',
-                          block, re.IGNORECASE)
+        mask = _code_mask(block)
+        match = next((entry for entry in re.finditer(
+            r'\{\s*thickness\s+([0-9]+(?:\.[0-9]+)?)', block, re.IGNORECASE)
+            if mask[entry.start()]), None)
         if match:
             values[_normalized_volume_name(name)] = float(match.group(1))
     return values
@@ -203,7 +157,7 @@ def _extract_profile(def_text, mdl_text):
     volume_names = [name for name, _block in _named_blocks(mdl_text, _VOLUME_RE)]
     if not volume_names:
         raise ValueError('MDL has no Volume blocks for a GOH vehicle DEF')
-    bones = {name.casefold() for name in _BONE_RE.findall(mdl_text)}
+    bones = {name.casefold() for name, _block in _named_blocks(mdl_text, _BONE_RE)}
     source_thickness = _source_thicknesses(def_text)
     volumes = []
     for name in volume_names:
@@ -219,12 +173,12 @@ def _extract_profile(def_text, mdl_text):
     fuel = _float_value(
         def_text,
         r'\{\s*FuelBag\b.*?\{\s*volume\s+([0-9.]+)', 600)
-    step = _float_value(def_text, r'\btank_trace\b.*?step\(([0-9.-]+)\)', 0.47)
-    length = _float_value(def_text, r'\btank_trace\b.*?len\(([0-9.-]+)\)', 0.8)
+    step = _float_value(def_text, r'\(\s*"tank_trace".*?step\(([0-9.-]+)\)', 0.47)
+    length = _float_value(def_text, r'\(\s*"tank_trace".*?len\(([0-9.-]+)\)', 0.8)
     barrels = int(max(1, min(8, _float_value(
         def_text, r'\{\s*Barrels\s+([0-9]+)', 1))))
 
-    places = [name for name in _PLACE_RE.findall(def_text)
+    places = [name for name, _block in _named_blocks(def_text, _PLACE_RE)
               if name.casefold().startswith('gun')]
     main_place = next((name for name in places
                        if not name.casefold().startswith('gunner')), None)
@@ -256,6 +210,9 @@ def build_vanilla_goh_def(def_text, mdl_text, mdl_filename):
     _validate_structure(mdl_text)
     if def_text:
         _validate_structure(def_text)
+    resource = classify_entity_definition(def_text)
+    if resource['category'] != 'vehicle' or resource['vehicle_kind'] != 'tracked':
+        raise UnsupportedVehicleResource(resource['category'], resource['vehicle_kind'])
     profile = _extract_profile(def_text, mdl_text)
     heavy = profile['weight'] >= 40.0
     very_heavy = profile['weight'] >= 55.0
@@ -357,6 +314,8 @@ def build_vanilla_goh_def(def_text, mdl_text, mdl_filename):
     generated = '\n'.join(lines)
     report = validate_vanilla_goh_def(generated, mdl_text, mdl_filename)
     report.update({
+        'source_category': resource['category'],
+        'source_vehicle_kind': resource['vehicle_kind'],
         'mass': profile['mass'],
         'weight': profile['weight'],
         'main_place': profile['main_place'],
@@ -403,17 +362,14 @@ def validate_vanilla_goh_def(def_text, mdl_text, mdl_filename):
     }
 
 
-def prepare_vanilla_goh_def(source_dir, mdl_path):
+def prepare_vanilla_goh_def(source_dir, mdl_path, def_path=None):
     """Validate inputs and build a GOH DEF plan without writing output."""
     mdl_filename = os.path.basename(mdl_path)
     entity_name = os.path.splitext(mdl_filename)[0]
-    source_def = os.path.join(source_dir, entity_name + '.def')
-    if not os.path.isfile(source_def):
-        candidates = sorted(
-            os.path.join(source_dir, name)
-            for name in os.listdir(source_dir)
-            if name.lower().endswith('.def'))
-        source_def = candidates[0] if candidates else None
+    source_def = find_source_entity_def(source_dir, mdl_path, definition=def_path)
+    if source_def is None:
+        raise ValueError('No source entity DEF references the selected MDL; '
+                         'vanilla tank DEF rebuild cannot infer a resource category.')
 
     def_text = ''
     source_bytes = b''

@@ -10,14 +10,19 @@ import os
 import re
 import shutil
 import tempfile
+from pathlib import Path
 
 import bpy
+
+from .texture_alpha import dilate_opaque_alpha, transparent_is_border_padding
+from .export_files import filesystem_path
 
 
 SOURCE_EXTENSIONS = (
     ".png", ".tga", ".bmp", ".jpg", ".jpeg", ".dds",
     ".tif", ".tiff", ".webp", ".gif",
 )
+NATIVE_RESOURCE_EXTENSIONS = ('.ctm', '.ebm', '.tex')
 
 _FORMAT_EXTENSIONS = {
     "BMP": ".bmp",
@@ -118,13 +123,19 @@ def image_export_filename(image, source_path=""):
         file_format = str(getattr(image, "file_format", "") or "").upper()
         extension = _FORMAT_EXTENSIONS.get(file_format, ".png")
 
-    # Keep the punctuation accepted by GEM2 texture names (notably @), while
+    # Keep GEM2 texture punctuation, including the # variant delimiter, while
     # preventing path traversal, control characters, and Unicode-only names.
-    stem = re.sub(r"[^A-Za-z0-9_.@+\-]", "_", stem)
+    # CJK body/face tokens (体/肌/顔) become Body/Skin/Face before stripping,
+    # otherwise 体.png collapses to _.png and the body auto-filter misses it.
+    try:
+        from .material_semantic import apply_cjk_aliases
+        stem = apply_cjk_aliases(stem)
+    except Exception:
+        pass
+    stem = re.sub(r"[^A-Za-z0-9_.@+#\-]", "_", stem)
     stem = stem.strip(" .") or "texture"
-    if (stem.upper() in {"CON", "PRN", "AUX", "NUL"}
-            or re.fullmatch(r"(?:COM|LPT)[1-9]", stem.upper())):
-        stem += "_tex"
+    from .export_files import generated_device_stem
+    stem = generated_device_stem(stem, '_tex')
     return stem + extension.lower()
 
 
@@ -276,6 +287,14 @@ def material_image_candidates(material, role="diffuse"):
             role_evidence=False, nonrole_evidence=False):
         if image is None:
             return
+        if node.get('gem2_hs2_surface_preview_only'):
+            # These retain Principled reflectance for Blender inspection;
+            # roughness/metallic must never enter GOH's Phong/Toon specular.
+            return
+        # Unconnected source-recovery normals are never diffuse/specular
+        # fallbacks, even if the material has no color texture.
+        if role != "bump" and image.get("gem2_recovered_normal_source") and not role_evidence:
+            return
         key = _pointer(image)
         row = candidates.get(key)
         if row is None:
@@ -337,6 +356,15 @@ def material_image_candidates(material, role="diffuse"):
     for principled, _owner_tree in principled_nodes:
         for socket in getattr(principled, "inputs", ()):
             if not _socket_matches(getattr(socket, "name", ""), role):
+                other_role = next((name for name in _ROLE_INPUTS if name != role
+                                   and _socket_matches(getattr(socket, "name", ""), name)), None)
+                if other_role is not None:
+                    # Filenames are weaker evidence than actual shader use.
+                    # This also follows diffuse mixes/alpha helpers and groups.
+                    for image, depth, path_socket, source_node in _walk_upstream(
+                            socket, role=other_role):
+                        add(image, 0, source_node, depth, path_socket,
+                            nonrole_evidence=True)
                 continue
             for image, depth, path_socket, source_node in _walk_upstream(
                     socket, role=role):
@@ -357,10 +385,19 @@ def material_image_candidates(material, role="diffuse"):
                 continue
             socket_name = getattr(link.to_socket, "name", "")
             normalized_socket = _normalize_socket_name(socket_name)
-            if _socket_matches(socket_name, role):
+            target_type = getattr(link.to_node, "type", "")
+            normal_color = target_type == "NORMAL_MAP" and normalized_socket == "color"
+            if normal_color:
+                if role == "bump":
+                    outgoing_role = max(outgoing_role, 220)
+                    role_link = True
+                else:
+                    outgoing_penalty = max(outgoing_penalty, 100)
+                    nonrole_link = True
+            elif _socket_matches(socket_name, role):
                 outgoing_role = max(outgoing_role, 220)
                 role_link = True
-            elif normalized_socket in {
+            elif any(_socket_matches(socket_name, name) for name in _ROLE_INPUTS) or normalized_socket in {
                     "toon tex", "sphere tex", "normal", "normal map",
                     "emission color", "coat normal", "specular",
                     "roughness"}:
@@ -382,6 +419,86 @@ def material_image_candidates(material, role="diffuse"):
 
 def resolve_material_image(material, role="diffuse"):
     """Return the best image for a material role, or ``None``."""
+    if material is not None and role == 'specular' and (
+            material.get('hs2_shader') or material.get('hs2_source_metadata')):
+        # Principled roughness has the opposite meaning to GOH's Phong
+        # reflectance. A known HS2 surface is converted by hs2_native_surface;
+        # an unverified shader must not export its roughness as a white spec map.
+        tree = material.node_tree
+        if tree is not None:
+            roughness_images = set()
+            explicit_images = set()
+            for node in tree.nodes:
+                if node.type != 'BSDF_PRINCIPLED':
+                    continue
+                for socket_name, images in (
+                        ('Roughness', roughness_images),
+                        ('Specular IOR Level', explicit_images)):
+                    socket = node.inputs.get(socket_name)
+                    if socket is not None and socket.is_linked:
+                        origin = socket.links[0].from_node
+                        if origin.type == 'TEX_IMAGE' and origin.image:
+                            images.add(origin.image.as_pointer())
+            if roughness_images and not explicit_images:
+                candidates = material_image_candidates(material, role)
+                if candidates and candidates[0]['image'].as_pointer() in roughness_images:
+                    return None
+    if (material is not None and material.get('hs2_shader') == 'Shader Forge/hair_07'
+            and material.get('hs2_hair_surface_recipe') in {
+                'hair07-substrate-view-Fresnel-ring-v1',
+                'hair07-portable-reflectance-source-reference-v2'}):
+        # The source MainTex is a control map, not diffuse. A deep live shader
+        # graph must not make the normal/material search export that raw map.
+        if role == 'specular':
+            return None  # Custom view metal/Fresnel != GOH native Phong/Toon.
+        if role == 'diffuse':
+            wanted = material.get('gem2_diffuse_source')
+            if wanted and material.node_tree:
+                for node in material.node_tree.nodes:
+                    if (node.type == 'TEX_IMAGE' and node.image
+                            and Path(bpy.path.abspath(node.image.filepath, library=node.image.library)).resolve()
+                            == Path(bpy.path.abspath(wanted, library=material.library)).resolve()):
+                        return node.image
+                # FBX copies portable albedo into .fbm while custom properties
+                # still name its original location. Accept that relocated map
+                # only when it feeds the active Principled Base Color directly
+                # (or through reroutes) and retains the recorded filename. Do
+                # not search the deep hair07 graph: MainTex is a control map.
+                tree = material.node_tree
+                output = next((n for n in tree.nodes
+                               if n.type == 'OUTPUT_MATERIAL' and n.is_active_output), None)
+
+                def direct_node(socket):
+                    seen = set()
+                    while socket is not None and socket.is_linked:
+                        node = socket.links[0].from_node
+                        if node.type != 'REROUTE':
+                            return node
+                        key = _pointer(node)
+                        if key in seen:
+                            break
+                        seen.add(key)
+                        socket = node.inputs[0]
+                    return None
+
+                shader = direct_node(output.inputs.get('Surface')) if output else None
+                node = (direct_node(shader.inputs.get('Base Color'))
+                        if shader and shader.type == 'BSDF_PRINCIPLED' else None)
+                if (node and node.type == 'TEX_IMAGE' and node.image
+                        and Path(node.image.filepath).name.casefold() == Path(wanted).name.casefold()):
+                    return node.image
+            return None
+    # This opt-in, exact HS2 skin contract retains Principled metallic/roughness
+    # for Blender/FBX preview, NOT GOH's incompatible specular slot. Stock GOH
+    # reads Phong specular; the user's Toon mod interprets it differently again.
+    # Do not accidentally export roughness, a data alpha or raw DetailGloss as
+    # specular. KKS, native materials and unmarked HS2 exports are unaffected.
+    if (material is not None and role == 'specular'
+            and material.get('gem2_hs2_surface_contract') == 'HS2-skin-surface-1'
+            and material.get('hs2_shader') in {'AIT/Skin True', 'AIT/Skin True Face'}):
+        return None
+    if material is not None and role == 'specular' and material.get('gem2_nz_surface') == 'nz-ue3-pbr-1':
+        return None  # NZ RMO is PBR data, not a native Phong specular texture.
     candidates = material_image_candidates(material, role)
     if not candidates:
         return None
@@ -395,8 +512,8 @@ def resolve_material_image(material, role="diffuse"):
     # to survive unusual custom shaders, while generic unrelated links fail
     # closed instead of exporting the wrong bitmap.
     if (best.get("nonrole_evidence") and not best.get("role_evidence")
-            and "mmd_base_tex" not in _node_text(
-                best["node"], best["image"])):
+            and not (role == "diffuse" and "mmd_base_tex" in _node_text(
+                best["node"], best["image"]))):
         return None
     # Non-diffuse roles must be linked or semantically named; otherwise the
     # ordinary diffuse fallback would be emitted as a bump/specular texture.
@@ -423,7 +540,7 @@ def iter_material_images(material):
 
 def _sha256_file(filepath):
     digest = hashlib.sha256()
-    with open(filepath, "rb") as handle:
+    with open(filesystem_path(filepath), "rb") as handle:
         while True:
             chunk = handle.read(1024 * 1024)
             if not chunk:
@@ -440,12 +557,96 @@ def _image_size(image):
         return 0, 0
 
 
-def image_alpha_profile(image, sample_limit=4096):
+def material_uv_triangles(mesh):
+    """Group final export UV triangles by material, including shared slots."""
+    import numpy as np
+
+    if isinstance(mesh, (list, tuple)):
+        groups = {}
+        for part in mesh:
+            for key, triangles in material_uv_triangles(part).items():
+                groups.setdefault(key, []).append(triangles)
+        return {key: np.concatenate(rows) for key, rows in groups.items()}
+    if mesh is None or mesh.uv_layers.active is None:
+        return {}
+    mesh.calc_loop_triangles()
+    count = len(mesh.loop_triangles)
+    if not count:
+        return {}
+    uvs = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    mesh.uv_layers.active.data.foreach_get('uv', uvs)
+    loops = np.empty(count * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get('loops', loops)
+    slots = np.empty(count, dtype=np.int32)
+    mesh.loop_triangles.foreach_get('material_index', slots)
+    triangles = uvs.reshape(-1, 2)[loops.reshape(-1, 3)]
+    groups = {}
+    for index, material in enumerate(mesh.materials):
+        if material is not None:
+            groups.setdefault(_pointer(material), []).append(index)
+    return {key: triangles[np.isin(slots, indices)]
+            for key, indices in groups.items()}
+
+
+def _uv_alpha_samples(alpha, width, height, uv_triangles):
+    """Conservative repeat-wrapped texel coverage with a filtering margin."""
+    import numpy as np
+
+    triangles = np.asarray(uv_triangles, dtype=np.float64)
+    if (triangles.ndim != 3 or triangles.shape[1:] != (3, 2)
+            or not len(triangles) or not np.isfinite(triangles).all()
+            or len(triangles) > 500000 or width * height > 16777216):
+        return None
+    covered = np.zeros((height, width), dtype=bool)
+    size = np.array((width, height), dtype=np.float64)
+    work = 0
+    for uv in triangles:
+        if np.abs(uv).max() > 1000000:
+            return None
+        low = np.floor(uv.min(axis=0) - 1.0 / size).astype(np.int64)
+        high = np.floor(uv.max(axis=0) + 1.0 / size).astype(np.int64)
+        if (high - low + 1).prod() > 16:
+            return None
+        points = uv * size
+        edges = np.roll(points, -1, axis=0) - points
+        area = (edges[0, 0] * -edges[2, 1]
+                - edges[0, 1] * -edges[2, 0])
+        orientation = 1.0 if area >= 0.0 else -1.0
+        for tile_u in range(int(low[0]), int(high[0]) + 1):
+            for tile_v in range(int(low[1]), int(high[1]) + 1):
+                local = points - np.array((tile_u, tile_v)) * size
+                minimum = np.maximum(0, np.floor(local.min(axis=0) - 1)).astype(int)
+                maximum = np.minimum(size, np.ceil(local.max(axis=0) + 1)).astype(int)
+                x0, y0 = minimum
+                x1, y1 = maximum
+                if x0 >= x1 or y0 >= y1:
+                    continue
+                if (x1 - x0) * (y1 - y0) > 4194304:
+                    return None
+                work += (x1 - x0) * (y1 - y0)
+                if work > 134217728:
+                    return None
+                xs = np.arange(x0, x1, dtype=np.float64)[None, :] + 0.5
+                ys = np.arange(y0, y1, dtype=np.float64)[:, None] + 0.5
+                inside = np.ones((y1 - y0, x1 - x0), dtype=bool)
+                # Expanded half-planes include tiny/degenerate faces and the
+                # neighboring texels used by bilinear filtering at UV edges.
+                for point, edge in zip(local, edges):
+                    side = orientation * (edge[0] * (ys - point[1])
+                                          - edge[1] * (xs - point[0]))
+                    inside &= side >= -(abs(edge[0]) + abs(edge[1]))
+                covered[y0:y1, x0:x1] |= inside
+    return alpha.reshape(height, width)[covered] if covered.any() else None
+
+
+def image_alpha_profile(image, sample_limit=4096, uv_triangles=None):
     """Sample a Blender image's alpha channel before staging/conversion.
 
     The generic and multipart exporters need the same semantic alpha decision as
     the PMX pipeline, but their source image may be packed and pathless. Reading
     the datablock keeps that decision independent of the external filepath.
+    When final UV triangles are supplied, ignore unused atlas transparency.
+    Unsupported or excessively large coverage falls back to the whole image.
     Returns ``None`` only when Blender cannot expose a usable pixel buffer.
     """
     import numpy as np
@@ -455,7 +656,11 @@ def image_alpha_profile(image, sample_limit=4096):
         return None
     pixel_count = width * height
     try:
-        raw = np.asarray(image.pixels, dtype=np.float32)
+        if hasattr(image.pixels, 'foreach_get'):
+            raw = np.empty(len(image.pixels), dtype=np.float32)
+            image.pixels.foreach_get(raw)
+        else:
+            raw = np.asarray(image.pixels, dtype=np.float32)
     except (AttributeError, TypeError, ValueError, RuntimeError):
         return None
     if raw.size == pixel_count * 3 or raw.size == pixel_count:
@@ -467,14 +672,21 @@ def image_alpha_profile(image, sample_limit=4096):
             "opaque_ratio": 1.0,
             "min_alpha": 1.0,
             "max_alpha": 1.0,
+            "coverage": "image",
         }
     if raw.size != pixel_count * 4:
         return None
     alpha = raw[3::4]
-    if alpha.size != pixel_count:
+    if alpha.size != pixel_count or not np.isfinite(alpha).all():
         return None
+    coverage = 'image'
+    if uv_triangles is not None:
+        used = _uv_alpha_samples(alpha, width, height, uv_triangles)
+        if used is not None:
+            alpha = used
+            coverage = 'uv'
     sample_limit = max(1, int(sample_limit))
-    if alpha.size > sample_limit:
+    if alpha.size > sample_limit and coverage != 'uv':
         step = max(1, (alpha.size + sample_limit - 1) // sample_limit)
         sample = alpha[::step]
         sample = np.concatenate((sample, alpha[:1], alpha[-1:]))
@@ -482,52 +694,84 @@ def image_alpha_profile(image, sample_limit=4096):
         sample = alpha
     return {
         "known": True,
-        "has_alpha": bool((sample < (250.0 / 255.0)).any()),
+        "has_alpha": bool((alpha < (250.0 / 255.0)).any()),
         "partial_ratio": float(((sample > (2.0 / 255.0))
                                  & (sample < (253.0 / 255.0))).mean()),
         "transparent_ratio": float((sample <= (2.0 / 255.0)).mean()),
         "opaque_ratio": float((sample >= (253.0 / 255.0)).mean()),
-        "min_alpha": float(sample.min()),
-        "max_alpha": float(sample.max()),
+        "min_alpha": float(alpha.min()),
+        "max_alpha": float(alpha.max()),
+        "coverage": coverage,
+        "covered_texels": int(alpha.size),
     }
 
 
 def _save_image_as_png(image, filepath):
+    """Serialize current pixels without saving or changing the source image."""
+    import numpy as np
+
     width, height = _image_size(image)
     if width <= 0 or height <= 0:
         raise TextureStageError(
             "Image %r has no pixel buffer" % getattr(image, "name", "<unnamed>"))
-    old_format = getattr(image, "file_format", None)
-    old_raw = getattr(image, "filepath_raw", None)
+    raw = np.empty(len(image.pixels), dtype=np.float32)
+    if hasattr(image.pixels, "foreach_get"):
+        image.pixels.foreach_get(raw)
+    else:
+        raw[:] = image.pixels[:]
+    pixel_count = width * height
+    if raw.size == pixel_count * 4:
+        pixels = raw
+    elif raw.size in {pixel_count, pixel_count * 3}:
+        pixels = np.ones((pixel_count, 4), dtype=np.float32)
+        if raw.size == pixel_count:
+            pixels[:, :3] = raw[:, None]
+        else:
+            pixels[:, :3] = raw.reshape(pixel_count, 3)
+        pixels = pixels.ravel()
+    else:
+        raise TextureStageError(
+            "Image %r has unsupported %d-value pixel buffer" %
+            (getattr(image, "name", "<unnamed>"), raw.size))
+
+    snapshot = bpy.data.images.new(
+        ".__gem2_export_pixels", width=width, height=height, alpha=True,
+        float_buffer=bool(getattr(image, "is_float", False)))
     try:
-        if hasattr(image, "file_format"):
-            image.file_format = "PNG"
+        snapshot.colorspace_settings.name = image.colorspace_settings.name
+        snapshot.alpha_mode = image.alpha_mode
+        snapshot.pixels.foreach_set(pixels)
+        snapshot.file_format = "PNG"
         try:
-            image.save(filepath=filepath)
+            snapshot.save(filepath=filepath)
         except TypeError:
-            image.save(filepath)
+            snapshot.save(filepath)
     finally:
-        if old_format is not None:
-            try:
-                image.file_format = old_format
-            except (AttributeError, RuntimeError, TypeError, ValueError):
-                pass
-        if old_raw is not None:
-            try:
-                image.filepath_raw = old_raw
-            except (AttributeError, RuntimeError, TypeError, ValueError):
-                pass
-    if not os.path.isfile(filepath) or os.path.getsize(filepath) <= 0:
+        bpy.data.images.remove(snapshot)
+    if (not os.path.isfile(filesystem_path(filepath))
+            or os.path.getsize(filesystem_path(filepath)) <= 0):
         raise TextureStageError(
             "Blender could not serialize image %r" % getattr(image, "name", "<unnamed>"))
 
 
-def fill_black_alpha(pixels, thresh=0.5, max_iter=48):
-    """Fill transparent black RGB from neighbouring solid pixels in-place."""
+def fill_black_alpha(pixels, thresh=0.5, max_iter=48, only_black=False,
+                     black_luma=0.06):
+    """Fill transparent RGB from neighbouring solid pixels in-place.
+
+    Alpha is never changed. ``only_black`` limits the fill to near-black RGB
+    (KK overlay fringe: transparent pixels store RGB=0, which otherwise
+    composites as a dark halo under ``{blend blend}``). Sheer fabrics that
+    already have real colour in low alpha are left alone.
+    """
     import numpy as np
 
     alpha = pixels[:, :, 3]
     mask = alpha < thresh
+    if only_black:
+        luma = (pixels[:, :, 0] * 0.2126
+                + pixels[:, :, 1] * 0.7152
+                + pixels[:, :, 2] * 0.0722)
+        mask = mask & (luma < float(black_luma))
     if not mask.any():
         return
     rgb = pixels[:, :, :3].copy()
@@ -561,9 +805,35 @@ def fill_black_alpha(pixels, thresh=0.5, max_iter=48):
     pixels[:, :, :3] = rgb
 
 
+def _load_conversion_image(source_path):
+    """Keep long Win32 prefixes out of Blender's image codec paths.
+
+    Python can copy a deeply nested source with its extended path. Blender's
+    image codec is given a disposable, ordinary temporary filename instead;
+    neither the source image nor the references written into MTL are changed.
+    """
+    source_path = os.fspath(source_path)
+    codec_copy = None
+    if os.name == 'nt' and (len(os.path.abspath(source_path)) >= 240
+                           or source_path.startswith(('\\\\?\\', '\\\\.\\'))):
+        fd, codec_copy = tempfile.mkstemp(
+            prefix='.__gem2_decode_', suffix=os.path.splitext(source_path)[1])
+        os.close(fd)
+    try:
+        if codec_copy:
+            shutil.copyfile(filesystem_path(source_path), codec_copy)
+        return bpy.data.images.load(codec_copy or source_path, check_existing=False), codec_copy
+    except BaseException:
+        if codec_copy and os.path.isfile(codec_copy):
+            os.remove(codec_copy)
+        raise
+
+
 def image_file_to_tga(source_path, target_path, soften=False,
                       fill_black=False, return_profile=False,
-                      alpha_scale=1.0, alpha_lift=0.0):
+                      alpha_scale=1.0, alpha_lift=0.0, flip_green=False,
+                      fill_fringe=False, dilate_alpha=0,
+                      pack_normal_ag=False):
     """Decode an image with Blender and write GEM2 type-2 BGRA32 TGA.
 
     Blender may expose RGB, RGBA, grayscale, or malformed channel counts
@@ -572,7 +842,10 @@ def image_file_to_tga(source_path, target_path, soften=False,
     """
     import numpy as np
 
-    image = bpy.data.images.load(source_path, check_existing=False)
+    target_parent = os.path.dirname(os.path.abspath(target_path))
+    if target_parent:
+        os.makedirs(filesystem_path(target_parent), exist_ok=True)
+    image, codec_copy = _load_conversion_image(source_path)
     try:
         width, height = _image_size(image)
         if width <= 0 or height <= 0:
@@ -612,18 +885,31 @@ def image_file_to_tga(source_path, target_path, soften=False,
                     pixels[:, :, :3] + lift[:, :, None], 0.0, 1.0)
         if fill_black:
             fill_black_alpha(pixels)
+        elif fill_fringe:
+            fill_black_alpha(pixels)
+        if int(dilate_alpha or 0) > 0:
+            dilate_opaque_alpha(pixels, radius=int(dilate_alpha))
+        if flip_green:
+            pixels[:, :, 1] = 1.0 - pixels[:, :, 1]
+        if pack_normal_ag:
+            # GEM2's ordinary bump shader reads n.agb: X comes from alpha,
+            # Y from green and Z from blue. The red channel is unused.
+            pixels[:, :, 3] = pixels[:, :, 0]
 
         alpha = pixels[:, :, 3]
         if had_alpha:
             has_alpha = bool((alpha < (250.0 / 255.0)).any())
             partial = (alpha > (2.0 / 255.0)) & (alpha < (253.0 / 255.0))
+            transparent = alpha <= (2.0 / 255.0)
             profile = {
                 "has_alpha": has_alpha,
                 "partial_ratio": float(partial.mean()),
-                "transparent_ratio": float((alpha <= (2.0 / 255.0)).mean()),
+                "transparent_ratio": float(transparent.mean()),
                 "opaque_ratio": float((alpha >= (253.0 / 255.0)).mean()),
                 "min_alpha": float(alpha.min()),
                 "max_alpha": float(alpha.max()),
+                "transparent_is_border": bool(
+                    transparent_is_border_padding(alpha)),
             }
         else:
             profile = {
@@ -633,6 +919,7 @@ def image_file_to_tga(source_path, target_path, soften=False,
                 "opaque_ratio": 1.0,
                 "min_alpha": 1.0,
                 "max_alpha": 1.0,
+                "transparent_is_border": True,
             }
 
         bgra = np.clip(pixels[:, :, [2, 1, 0, 3]], 0.0, 1.0)
@@ -645,7 +932,9 @@ def image_file_to_tga(source_path, target_path, soften=False,
             height & 0xFF, (height >> 8) & 0xFF,
             32, 0x08,
         ))
-        with open(target_path, "wb") as handle:
+        if target_parent:
+            os.makedirs(filesystem_path(target_parent), exist_ok=True)
+        with open(filesystem_path(target_path), "wb") as handle:
             handle.write(header)
             handle.write(payload)
         return profile if return_profile else bool(profile["has_alpha"])
@@ -654,23 +943,92 @@ def image_file_to_tga(source_path, target_path, soften=False,
             bpy.data.images.remove(image)
         except (AttributeError, RuntimeError, ValueError):
             pass
+        if codec_copy and os.path.isfile(codec_copy):
+            os.remove(codec_copy)
 
 
 def _write_atomic(destination, source_path=None, payload=None):
     parent = os.path.dirname(destination)
     fd, temporary = tempfile.mkstemp(
-        prefix=".__gem2_texture_", suffix=".tmp", dir=parent)
+        prefix=".__gem2_texture_", suffix=".tmp", dir=filesystem_path(parent, force=True))
     os.close(fd)
     try:
         if source_path is not None:
-            shutil.copy2(source_path, temporary)
+            # Staged textures are working copies that conversion may replace
+            # or remove. Copy bytes only: copy2 also inherits the source's
+            # Windows read-only bit and makes a valid source unexportable.
+            # The original texture's data and permissions remain untouched.
+            shutil.copyfile(filesystem_path(source_path), temporary)
         else:
             with open(temporary, "wb") as handle:
                 handle.write(payload or b"")
-        os.replace(temporary, destination)
+        os.replace(temporary, filesystem_path(destination))
     finally:
         if os.path.isfile(temporary):
             os.remove(temporary)
+
+
+def normal_staging_variant(image, source_info):
+    """Separate normal consumers whose output encoding differs from colour."""
+    encoding = str((source_info or {}).get("encoding") or "unknown").casefold()
+    if encoding == "rgb-opengl":
+        return "bump-rgb-opengl"
+    filename = image_export_filename(image, resolved_image_path(image))
+    return "bump-dds" if filename.lower().endswith(".dds") else ""
+
+
+def _native_texture_family(source_path):
+    """Inspect only the associated family of a verified native TGA/DDS."""
+    if not source_path:
+        return [], ""
+    source_path = os.path.abspath(source_path)
+    source_stem, extension = os.path.splitext(os.path.basename(source_path))
+    extension = extension.casefold()
+    directory = os.path.dirname(source_path)
+    # A packed primary may no longer exist externally while its verified
+    # source directory still contains the associated texture variants.
+    if extension not in {".tga", ".dds"} or not os.path.isdir(filesystem_path(directory)):
+        return [], ""
+    base_stem, separator, primary_variant = source_stem.partition("#")
+    primary_suffix = "#" + primary_variant if separator else ""
+    prefix = (base_stem + "#").casefold()
+    names = sorted(os.listdir(filesystem_path(directory)), key=str.casefold)
+    # A directly referenced variant also belongs to the base texture family.
+    if primary_suffix:
+        base_name = base_stem + extension
+        if (base_name not in names
+                and os.path.isfile(filesystem_path(os.path.join(directory, base_name)))):
+            names.append(base_name)
+    members = {}
+    source_key = os.path.normcase(source_path)
+    for filename in names:
+        stem, member_extension = os.path.splitext(filename)
+        if (member_extension.casefold() != extension
+                or not (stem.casefold().startswith(prefix)
+                        or (primary_suffix and stem.casefold() == base_stem.casefold()))):
+            continue
+        candidate = os.path.join(directory, filename)
+        if (not os.path.isfile(filesystem_path(candidate))
+                or os.path.normcase(candidate) == source_key):
+            continue
+        suffix = stem[len(base_stem):]
+        key = suffix.casefold()
+        digest = _sha256_file(candidate)
+        old = members.get(key)
+        if old is not None:
+            if old["digest"] != digest:
+                raise TextureStageError("Conflicting native texture variants: %s" % candidate)
+            continue
+        members[key] = {"suffix": suffix, "extension": extension,
+                        "source": candidate, "digest": digest}
+    family = [members[key] for key in sorted(members)]
+    digest = hashlib.sha256()
+    digest.update(primary_suffix.casefold().encode("utf-8") + b"\0")
+    for member in family:
+        digest.update(member["suffix"].casefold().encode("utf-8") + b"\0")
+        digest.update(member["extension"].encode("ascii") + b"\0")
+        digest.update(member["digest"].encode("ascii") + b"\0")
+    return family, digest.hexdigest()
 
 
 class TextureStager:
@@ -678,7 +1036,7 @@ class TextureStager:
 
     def __init__(self, output_dir):
         self.output_dir = os.path.abspath(output_dir)
-        os.makedirs(self.output_dir, exist_ok=True)
+        os.makedirs(filesystem_path(self.output_dir), exist_ok=True)
         self._by_image = {}
         self._by_source = {}
         self._by_digest = {}
@@ -690,66 +1048,148 @@ class TextureStager:
         key = stem.casefold()
         result = []
         try:
-            filenames = os.listdir(self.output_dir)
+            filenames = os.listdir(filesystem_path(self.output_dir))
         except OSError:
             return result
-        allowed = set(SOURCE_EXTENSIONS) | {".tga"}
+        allowed = set(SOURCE_EXTENSIONS) | set(NATIVE_RESOURCE_EXTENSIONS)
         for filename in filenames:
             base, extension = os.path.splitext(filename)
             if (base.casefold() == key
                     and extension.casefold() in allowed):
                 candidate = os.path.join(self.output_dir, filename)
-                if os.path.isfile(candidate):
+                if os.path.isfile(filesystem_path(candidate)):
                     result.append(candidate)
         return result
 
-    def _allocate(self, filename, digest):
+    def _allocate(self, filename, digest, identity, family):
+        _variant, _preserve_native, family_digest = identity
         preferred_stem, extension = os.path.splitext(filename)
+        base_stem, separator, primary_variant = preferred_stem.partition("#")
+        primary_suffix = "#" + primary_variant if separator else ""
         ordinal = 1
         while True:
-            stem = (preferred_stem if ordinal == 1 else
-                    "%s_%d" % (preferred_stem, ordinal))
-            key = stem.casefold()
-            planned = self._by_stem.get(key)
-            if planned is not None:
-                if planned["digest"] == digest:
-                    return planned, None
-                ordinal += 1
-                continue
-
-            disk_paths = self._disk_paths_for_stem(stem)
-            candidate_name = stem + extension
-            candidate_path = os.path.join(self.output_dir, candidate_name)
-            # Reuse an unconverted source left by an interrupted export only
-            # when it is the exact payload and sole texture for this stem.
-            if len(disk_paths) == 1 and os.path.normcase(
-                    disk_paths[0]) == os.path.normcase(candidate_path):
+            base = base_stem if ordinal == 1 else "%s_%d" % (base_stem, ordinal)
+            stem = base + primary_suffix
+            candidates = [{"stem": stem, "filename": stem + extension,
+                           "digest": digest}]
+            for member in family:
+                member_stem = base + member["suffix"]
+                candidates.append({"stem": member_stem,
+                                   "filename": member_stem + member["extension"],
+                                   "digest": member["digest"],
+                                   "source": member["source"]})
+            expected_stems = {candidate["stem"].casefold() for candidate in candidates}
+            collision = False
+            if family_digest:
+                # An unrelated leftover variant must not become part of this
+                # actor merely because its primary payload happens to match.
+                prefix = (base + "#").casefold()
+                planned_stems = set(self._by_stem)
+                disk_stems = {os.path.splitext(name)[0].casefold()
+                              for name in os.listdir(filesystem_path(self.output_dir))
+                              if os.path.splitext(name)[1].casefold()
+                              in SOURCE_EXTENSIONS + NATIVE_RESOURCE_EXTENSIONS}
+                collision = any(
+                    (key == base.casefold() or key.startswith(prefix))
+                    and key not in expected_stems
+                    for key in planned_stems | disk_stems)
+            for candidate in candidates:
+                candidate["path"] = os.path.join(self.output_dir, candidate["filename"])
+                planned = self._by_stem.get(candidate["stem"].casefold())
+                if planned is not None:
+                    if (planned["digest"] != candidate["digest"]
+                            or planned.get("_gem2_identity") != identity):
+                        collision = True
+                    continue
+                disk_paths = self._disk_paths_for_stem(candidate["stem"])
+                if not disk_paths and not os.path.exists(filesystem_path(candidate["path"])):
+                    continue
                 try:
-                    if _sha256_file(candidate_path) == digest:
-                        ref = {
-                            "filename": candidate_name,
-                            "stem": stem,
-                            "path": candidate_path,
-                            "digest": digest,
-                        }
-                        self._by_stem[key] = ref
-                        self._by_digest[digest] = ref
-                        return ref, None
+                    same = (len(disk_paths) == 1
+                            and os.path.normcase(disk_paths[0]) == os.path.normcase(candidate["path"])
+                            and _sha256_file(disk_paths[0]) == candidate["digest"])
                 except OSError:
-                    pass
-            if not disk_paths and not os.path.exists(candidate_path):
-                return None, candidate_name
+                    same = False
+                if not same:
+                    collision = True
+            if not collision:
+                return self._by_stem.get(stem.casefold()), candidates
             ordinal += 1
 
-    def stage(self, image, source_label="", strict=True):
-        """Stage one image and return ``{filename, stem, path, digest}``."""
+    def _use_ref(self, image_key, ref, role):
+        self._by_image[image_key] = ref
+        if role:
+            ref["role"] = role
+            roles = ref.setdefault("_gem2_roles", [])
+            if role not in roles:
+                roles.append(role)
+        return ref
+
+    def stage_native_file(self, source_path, role=''):
+        """Copy an encoded shader slot/family without image decoding.
+
+        In particular a height-slot DDS can be a cubemap, not a 2D normal map.
+        This uses the same extensionless-stem allocator as ordinary textures,
+        but a separate consumer identity prevents later image conversion from
+        altering a lightmap, cubemap or compressed engine resource.
+        """
+        source_path = os.path.abspath(source_path)
+        if (not os.path.isfile(filesystem_path(source_path)) or os.path.splitext(source_path)[1].casefold()
+                not in SOURCE_EXTENSIONS + NATIVE_RESOURCE_EXTENSIONS):
+            raise TextureStageError('Unsupported native shader resource: ' + source_path)
+        digest = _sha256_file(source_path)
+        family, family_digest = _native_texture_family(source_path)
+        identity = ('native-slot', True, family_digest)
+        digest_key = (digest,) + identity
+        ref = self._by_digest.get(digest_key)
+        if ref is None:
+            ref, candidates = self._allocate(os.path.basename(source_path), digest, identity, family)
+            if ref is None:
+                created = []
+                try:
+                    for index, candidate in enumerate(candidates):
+                        destination = candidate['path']
+                        if os.path.exists(filesystem_path(destination)):
+                            if (not os.path.isfile(filesystem_path(destination))
+                                    or _sha256_file(destination) != candidate['digest']):
+                                raise TextureStageError('Reserved texture changed: ' + destination)
+                            continue
+                        _write_atomic(destination,
+                                      source_path=candidate['source'] if index else source_path)
+                        created.append(destination)
+                        if _sha256_file(destination) != candidate['digest']:
+                            raise TextureStageError('Native shader resource changed: ' + source_path)
+                except BaseException:
+                    for destination in created:
+                        if os.path.isfile(filesystem_path(destination)):
+                            os.remove(filesystem_path(destination))
+                    raise
+                ref = dict(candidates[0])
+                ref.update(_gem2_variant='native-slot', _gem2_preserve_native=True,
+                           _gem2_family_digest=family_digest, _gem2_identity=identity,
+                           _gem2_family=candidates[1:])
+                for candidate in candidates:
+                    candidate['_gem2_identity'] = identity
+                    self._by_stem[candidate['stem'].casefold()] = ref if candidate is candidates[0] else candidate
+            self._by_digest[digest_key] = ref
+        if role:
+            roles = ref.setdefault('_gem2_roles', [])
+            if role not in roles:
+                roles.append(role)
+        return ref
+
+    def stage(self, image, source_label="", strict=True, role="", variant="",
+              preserve_native=False, family_source=""):
+        """Stage pixels, sharing only consumers with the same output treatment.
+
+        The caller verifies native provenance before requesting preservation
+        or supplying a TGA/DDS family source. Dirty pixels always override
+        preservation, while associated native variants retain their bytes.
+        """
         if image is None:
             return None
-        image_key = _pointer(image)
-        existing = self._by_image.get(image_key)
-        if existing is not None:
-            return existing
-
+        variant = str(variant or "")
+        dirty = bool(getattr(image, "is_dirty", False))
         source_path = resolved_image_path(image)
         packed = getattr(image, "packed_file", None)
         packed_data = None
@@ -761,38 +1201,89 @@ class TextureStager:
 
         temporary_source = None
         try:
-            # Packed pixels are authoritative even when Blender retains an
-            # existing external filepath. The file on disk may be stale or a
-            # different revision of the same image.
-            if packed_data:
+            preserve_native = bool(preserve_native and not dirty
+                                   and (packed_data or (source_path and os.path.isfile(filesystem_path(source_path)))))
+            family, family_digest = _native_texture_family(family_source)
+            identity = (variant, preserve_native, family_digest)
+            image_key = (_pointer(image),) + identity
+            existing = self._by_image.get(image_key) if not dirty else None
+            if existing is not None:
+                return self._use_ref(image_key, existing, role)
+
+            # Unsaved pixels win over both encoded sources. Snapshot them into
+            # an independent image so saving cannot clear the source's dirty
+            # flag or make its retained filepath authoritative next time.
+            if dirty or not (packed_data or (source_path and os.path.isfile(filesystem_path(source_path)))):
                 filename = image_export_filename(image, source_path)
-                digest = hashlib.sha256(packed_data).hexdigest()
-                writer = ("bytes", packed_data)
-                source_key = None
-            elif source_path and os.path.isfile(source_path):
-                filename = image_export_filename(image, source_path)
-                digest = _sha256_file(source_path)
-                writer = ("file", source_path)
-                source_key = os.path.normcase(os.path.abspath(source_path))
-                old = self._by_source.get(source_key)
-                if old is not None:
-                    self._by_image[image_key] = old
-                    return old
-            else:
-                filename = image_export_filename(image)
+                # Blender serializes pixels to an ordinary scratch filename;
+                # _write_atomic then commits them to any deep output directory.
                 fd, temporary_source = tempfile.mkstemp(
-                    prefix=".__gem2_image_", suffix=".png",
-                    dir=self.output_dir)
+                    prefix=".__gem2_image_", suffix=".png")
                 os.close(fd)
                 _save_image_as_png(image, temporary_source)
                 filename = os.path.splitext(filename)[0] + ".png"
                 digest = _sha256_file(temporary_source)
                 writer = ("file", temporary_source)
                 source_key = None
+            # Clean packed pixels remain authoritative even when the retained
+            # external filepath exists but contains a different revision.
+            elif packed_data:
+                filename = image_export_filename(image, source_path)
+                digest = hashlib.sha256(packed_data).hexdigest()
+                writer = ("bytes", packed_data)
+                source_key = None
+            else:
+                filename = image_export_filename(image, source_path)
+                digest = _sha256_file(source_path)
+                writer = ("file", source_path)
+                source_key = (os.path.normcase(os.path.abspath(source_path)), digest) + identity
+                old = self._by_source.get(source_key)
+                if old is not None:
+                    return self._use_ref(image_key, old, role)
+
+            digest_key = (digest,) + identity
+            ref = self._by_digest.get(digest_key)
+            if ref is None:
+                ref, candidates = self._allocate(filename, digest, identity, family)
+                if ref is None:
+                    created = []
+                    try:
+                        for index, candidate in enumerate(candidates):
+                            destination = candidate["path"]
+                            if os.path.exists(filesystem_path(destination)):
+                                if (not os.path.isfile(filesystem_path(destination))
+                                        or _sha256_file(destination) != candidate["digest"]):
+                                    raise TextureStageError("Reserved texture changed: %s" % destination)
+                                continue
+                            if index:
+                                _write_atomic(destination, source_path=candidate["source"])
+                            elif writer[0] == "file":
+                                _write_atomic(destination, source_path=writer[1])
+                            else:
+                                _write_atomic(destination, payload=writer[1])
+                            created.append(destination)
+                    except BaseException:
+                        for destination in created:
+                            if os.path.isfile(filesystem_path(destination)):
+                                os.remove(filesystem_path(destination))
+                        raise
+                    ref = dict(candidates[0])
+                    ref["_gem2_variant"] = variant
+                    ref["_gem2_preserve_native"] = preserve_native
+                    ref["_gem2_family_digest"] = family_digest
+                    ref["_gem2_identity"] = identity
+                    ref["_gem2_family"] = candidates[1:]
+                    self._by_stem[ref["stem"].casefold()] = ref
+                    for candidate in candidates[1:]:
+                        candidate["_gem2_identity"] = identity
+                        self._by_stem[candidate["stem"].casefold()] = candidate
+                self._by_digest[digest_key] = ref
+            # Packed revisions must not populate the external-file cache.
+            if source_key is not None:
+                self._by_source[source_key] = ref
+            return self._use_ref(image_key, ref, role)
         except (OSError, RuntimeError, ValueError, TypeError,
                 AttributeError, ReferenceError, TextureStageError) as exc:
-            if temporary_source and os.path.isfile(temporary_source):
-                os.remove(temporary_source)
             if not strict:
                 print("[GEM2] texture skipped: %s (%s)" % (
                     source_label or getattr(image, "name", "<unnamed>"), exc))
@@ -801,31 +1292,6 @@ class TextureStager:
                 "Cannot stage texture %r: %s" % (
                     source_label or getattr(image, "name", "<unnamed>"), exc)) from exc
 
-        try:
-            by_digest = self._by_digest.get(digest)
-            if by_digest is not None:
-                ref = by_digest
-            else:
-                ref, allocated_name = self._allocate(filename, digest)
-                if ref is None:
-                    destination = os.path.join(self.output_dir, allocated_name)
-                    if writer[0] == "file":
-                        _write_atomic(destination, source_path=writer[1])
-                    else:
-                        _write_atomic(destination, payload=writer[1])
-                    ref = {
-                        "filename": allocated_name,
-                        "stem": os.path.splitext(allocated_name)[0],
-                        "path": destination,
-                        "digest": digest,
-                    }
-                    self._by_stem[ref["stem"].casefold()] = ref
-                    self._by_digest[digest] = ref
-            self._by_image[image_key] = ref
-            if source_path and os.path.isfile(source_path):
-                self._by_source[os.path.normcase(
-                    os.path.abspath(source_path))] = ref
-            return ref
         finally:
             if temporary_source and os.path.isfile(temporary_source):
                 os.remove(temporary_source)
@@ -839,12 +1305,21 @@ class TextureStager:
                 continue
             label = "%s:%s" % (
                 source_label or getattr(material, "name", "material"), role)
-            refs[role] = self.stage(image, source_label=label)
+            source_info = None
+            if role == "bump":
+                from .source_materials import normal_source_info
+                source_info = normal_source_info(material, image)
+            variant = normal_staging_variant(image, source_info) if source_info else ""
+            ref = self.stage(image, source_label=label, role=role, variant=variant)
+            if source_info:
+                ref["source_normal_encoding"] = source_info["encoding"]
+                ref["normal_confidence"] = source_info["confidence"]
+            refs[role] = ref
         return refs
 
 
 def convert_staged_to_tga(refs, fill_black_default=False):
-    """Normalize staged images to GEM2's 32-bit type-2 TGA representation.
+    """Convert processed images; retain verified, clean native TGA/DDS bytes.
 
     ``TextureStager`` has already reserved unique stems. Conversion preserves
     those stems, so every MTL reference remains tied to exactly one TGA file.
@@ -861,31 +1336,57 @@ def convert_staged_to_tga(refs, fill_black_default=False):
         source = ref["path"]
         stem = ref["stem"]
         fill_black = bool(ref.get("fill_black", fill_black_default))
-        if os.path.splitext(source)[1].casefold() == ".tga":
+        extension = os.path.splitext(source)[1].casefold()
+        roles = {str(role).casefold()
+                 for role in (ref.get("_gem2_roles") or ())}
+        if not roles and ref.get("role"):
+            roles.add(str(ref["role"]).casefold())
+        bump_only = roles == {"bump"}
+        source_normal_encoding = str(
+            ref.get("source_normal_encoding") or "unknown").casefold()
+        pack_normal_ag = bool(
+            bump_only and source_normal_encoding == "rgb-opengl"
+            and extension != ".dds")
+        # GEM2 bump maps are commonly BC5/ATI2 DDS (DirectX). Re-encoding them
+        # through TGA inverts the green channel and loses the compression the
+        # engine expects. Leave original DDS bytes alone.
+        if extension == ".dds" and (bump_only or (
+                ref.get('_gem2_preserve_native') and not fill_black)):
+            continue
+        # Only a verified Blender tangent Normal Map graph proves RGB OpenGL
+        # input. Candidate filenames and legacy game TGA/DDS remain untouched.
+        flip_green = pack_normal_ag
+        if extension == ".tga":
+            if ref.get("_gem2_preserve_native") and not fill_black and not pack_normal_ag:
+                # Native RLE, extension areas and Gamma metadata are meaningful
+                # source data; decoding equal pixels is not a faithful copy.
+                continue
             temporary = source + ".__gem2_normalized.tga"
             try:
                 image_file_to_tga(
-                    source, temporary, soften=False, fill_black=fill_black)
-                os.replace(temporary, source)
+                    source, temporary, soften=False, fill_black=fill_black,
+                    flip_green=flip_green, pack_normal_ag=pack_normal_ag)
+                os.replace(filesystem_path(temporary), filesystem_path(source))
             finally:
-                if os.path.isfile(temporary):
-                    os.remove(temporary)
+                if os.path.isfile(filesystem_path(temporary)):
+                    os.remove(filesystem_path(temporary))
             ref["filename"] = stem + ".tga"
             ref["path"] = source
             continue
         target = os.path.join(os.path.dirname(source), stem + ".tga")
-        if os.path.exists(target):
+        if os.path.exists(filesystem_path(target)):
             raise TextureStageError(
                 "Reserved texture target already exists: %s" % target)
         try:
             image_file_to_tga(
-                source, target, soften=False, fill_black=fill_black)
+                source, target, soften=False, fill_black=fill_black,
+                flip_green=flip_green, pack_normal_ag=pack_normal_ag)
         except BaseException:
-            if os.path.isfile(target):
-                os.remove(target)
+            if os.path.isfile(filesystem_path(target)):
+                os.remove(filesystem_path(target))
             raise
-        if os.path.isfile(source):
-            os.remove(source)
+        if os.path.isfile(filesystem_path(source)):
+            os.remove(filesystem_path(source))
         ref["filename"] = stem + ".tga"
         ref["path"] = target
     return refs

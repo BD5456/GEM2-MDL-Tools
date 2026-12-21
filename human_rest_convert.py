@@ -61,6 +61,15 @@ class HumanRestConversionError(RuntimeError):
     """Raised when a human rest conversion cannot be performed safely."""
 
 
+_DISPLAY_REST_PROPERTY_KEYS = (
+    'mowas2_frame0_rest',
+    'gem2_frame0_rest_mode',
+    'gem2_human_rest_raw_rest',
+    'gem2_human_rest_display_rest',
+    'gem2_human_rest_display_version',
+)
+
+
 class HumanRestGraph:
     """Raw MDL rest data needed by a mesh conversion."""
 
@@ -221,7 +230,10 @@ def _proper_display_matrix(matrix, name):
         float(linear.col[1].dot(linear.col[2]))))
     if orthogonal_error > 1.0e-4 or abs(determinant - 1.0) > 1.0e-4:
         try:
-            linear = linear.to_quaternion().to_matrix()
+            # A quaternion derived from a scaled/noisy MDL matrix is not
+            # necessarily unit length. Blender normalizes EditBone frames;
+            # normalize here too so validation compares the same rotation.
+            linear = linear.to_quaternion().normalized().to_matrix()
         except (AttributeError, RuntimeError, ValueError) as exc:
             raise HumanRestConversionError(
                 'Could not normalize display rest matrix: ' + name) from exc
@@ -391,9 +403,9 @@ def load_rest_graph(path):
     if not os.path.isfile(path):
         raise HumanRestConversionError('MDL file not found: ' + path)
     from . import mdl_io
+    from .mdl_resources import read_resource_text
     try:
-        with open(path, 'r', encoding='utf-8', errors='ignore') as handle:
-            content = handle.read()
+        content = read_resource_text(path)
         _validate_braces(content)
         roots, parsed_mesh_parent = mdl_io.parse_mdl(content)
     except OSError as exc:
@@ -740,6 +752,15 @@ def apply_human_display_rest(armature, graph=None, tolerance=1.0e-4,
     """
     if armature is None or getattr(armature, 'type', None) != 'ARMATURE':
         raise HumanRestConversionError('Human display rest requires an armature')
+    active_scene = getattr(getattr(bpy, 'context', None), 'scene', None)
+    try:
+        in_active_scene = active_scene is not None and any(
+            candidate is armature for candidate in active_scene.objects)
+    except (AttributeError, ReferenceError, RuntimeError, TypeError):
+        in_active_scene = False
+    if not in_active_scene:
+        raise HumanRestConversionError(
+            'Human display rest requires the armature scene to be active')
     if getattr(armature, 'mode', 'OBJECT') != 'OBJECT':
         raise HumanRestConversionError(
             'Human display rest rebuild requires Object mode')
@@ -792,7 +813,11 @@ def apply_human_display_rest(armature, graph=None, tolerance=1.0e-4,
                 edit_bone.parent = (edit_bones.get(parent_name)
                                     if parent_name in expected else None)
             for name in ordered:
-                edit_bones[name].matrix = expected[name]
+                edit_bone = edit_bones[name]
+                # Coincident helper heads can leave a near-zero imported bone.
+                # Give its direction stable precision before matrix assignment.
+                edit_bone.length = max(DISPLAY_LENGTH, float(edit_bone.length))
+                edit_bone.matrix = expected[name]
 
             # Length changes do not alter the rest matrix when they follow the
             # assigned local Y axis, but make the otherwise tiny display bones
@@ -874,6 +899,119 @@ def _restore_pose_state(state):
         try:
             armature.data.pose_position = pose_position
         except (AttributeError, ReferenceError, RuntimeError):
+            pass
+
+
+def _capture_display_rest_state(armature):
+    """Capture every armature field changed by display-rest rebuilding."""
+    bones = {}
+    for bone in armature.data.bones:
+        bones[bone.name] = {
+            'head': bone.head_local.copy(),
+            'tail': bone.tail_local.copy(),
+            'matrix': bone.matrix_local.copy(),
+            'parent': bone.parent.name if bone.parent else '',
+            'use_connect': bool(bone.use_connect),
+        }
+    properties = {}
+    for key in _DISPLAY_REST_PROPERTY_KEYS:
+        try:
+            if key in armature:
+                properties[key] = (True, armature.get(key))
+            else:
+                properties[key] = (False, None)
+        except (AttributeError, ReferenceError, RuntimeError, TypeError):
+            properties[key] = (False, None)
+    return {
+        'armature': armature,
+        'bones': bones,
+        'properties': properties,
+        'pose': _capture_pose_state(armature),
+    }
+
+
+def _restore_display_rest_state(state):
+    """Restore a display-rest snapshot without touching unrelated objects."""
+    armature = state.get('armature')
+    if armature is None or getattr(armature, 'type', None) != 'ARMATURE':
+        return
+    if getattr(armature, 'mode', 'OBJECT') != 'OBJECT':
+        _mode_set_for_armature(armature, 'OBJECT')
+    previous_active = bpy.context.view_layer.objects.active
+    previous_selected = list(bpy.context.selected_objects)
+    try:
+        for obj in previous_selected:
+            obj.select_set(False)
+        armature.select_set(True)
+        bpy.context.view_layer.objects.active = armature
+        _mode_set_for_armature(armature, 'EDIT')
+        try:
+            edit_bones = armature.data.edit_bones
+            # Parent assignments can move connected heads. Restore the raw
+            # geometry first, then reconnect the original hierarchy.
+            for name in state['bones']:
+                edit_bone = edit_bones.get(name)
+                if edit_bone is not None:
+                    edit_bone.use_connect = False
+                    edit_bone.parent = None
+            for name, values in state['bones'].items():
+                edit_bone = edit_bones.get(name)
+                if edit_bone is None:
+                    continue
+                edit_bone.matrix = values['matrix']
+                edit_bone.head = values['head']
+                edit_bone.tail = values['tail']
+            for name, values in state['bones'].items():
+                edit_bone = edit_bones.get(name)
+                parent = edit_bones.get(values['parent']) if values['parent'] else None
+                if edit_bone is None:
+                    continue
+                edit_bone.parent = parent
+                edit_bone.use_connect = bool(values['use_connect'])
+        finally:
+            _mode_set_for_armature(armature, 'OBJECT')
+    finally:
+        for obj in list(bpy.context.selected_objects):
+            try:
+                obj.select_set(False)
+            except (ReferenceError, RuntimeError):
+                pass
+        for obj in previous_selected:
+            try:
+                if any(candidate is obj for candidate in bpy.context.view_layer.objects):
+                    obj.select_set(True)
+            except (AttributeError, ReferenceError, RuntimeError):
+                pass
+        try:
+            bpy.context.view_layer.objects.active = (
+                previous_active if previous_active is not None
+                and any(candidate is previous_active
+                        for candidate in bpy.context.view_layer.objects)
+                else None)
+        except (AttributeError, ReferenceError, RuntimeError):
+            bpy.context.view_layer.objects.active = None
+    for key, (present, value) in state['properties'].items():
+        try:
+            if present:
+                armature[key] = value
+            elif key in armature:
+                del armature[key]
+        except (AttributeError, ReferenceError, RuntimeError, TypeError):
+            pass
+    _restore_pose_state(state['pose'])
+    try:
+        bpy.context.view_layer.update()
+    except (AttributeError, RuntimeError):
+        pass
+
+
+def _restore_display_rest_states(states):
+    for state in reversed(tuple(states or ())):
+        try:
+            _restore_display_rest_state(state)
+        except (AttributeError, ReferenceError, RuntimeError, TypeError):
+            # The data block may have been removed by a caller's recovery
+            # path. Mesh rollback must still be attempted for other objects.
             pass
 
 
@@ -1208,11 +1346,10 @@ def convert_mesh(mesh, source_armature, destination_armature,
         raise HumanRestConversionError(
             'Weighted groups are absent from a rest graph: ' + ', '.join(unknown))
 
-    if _prepare_display:
-        # A legacy frame-0 armature without retained raw metadata is rejected
-        # above; otherwise make both rigs use the same normalized display rest.
-        apply_human_display_rest(source_armature, source_graph)
-        apply_human_display_rest(destination_armature, destination_graph)
+    display_states = ([
+        _capture_display_rest_state(source_armature),
+        _capture_display_rest_state(destination_armature),
+    ] if _prepare_display else [])
 
     source_bridge = source_graph.ancestor_bridge()
     destination_bridge = destination_graph.ancestor_bridge()
@@ -1278,6 +1415,17 @@ def convert_mesh(mesh, source_armature, destination_armature,
         new_coordinates.append(object_transform @ vertex.co)
         per_vertex_object_transforms.append(object_transform)
 
+    if _prepare_display:
+        # All validation and calculations above are data-only.  Rebuilding the
+        # display rest is the first context-sensitive mutation, so a failure
+        # here or below can restore both armatures as part of the transaction.
+        try:
+            apply_human_display_rest(source_armature, source_graph)
+            apply_human_display_rest(destination_armature, destination_graph)
+        except Exception:
+            _restore_display_rest_states(display_states)
+            raise
+
     # All validation and calculations finish before mutating Blender data.
     state = _capture_mesh_state(mesh, destination_armature)
     key_blocks = state['key_blocks']
@@ -1333,6 +1481,7 @@ def convert_mesh(mesh, source_armature, destination_armature,
     except Exception:
         if _rollback_on_error:
             _restore_mesh_state(state)
+            _restore_display_rest_states(display_states)
         raise
 
 
@@ -1348,13 +1497,17 @@ def convert_meshes(meshes, source_armature, destination_armature,
     destination_graph = destination_graph or graph_from_armature(destination_armature)
     _assert_human_display_source(source_armature, 'Source armature')
     _assert_human_display_target(destination_armature)
-    if _prepare_display:
-        apply_human_display_rest(source_armature, source_graph)
-        apply_human_display_rest(destination_armature, destination_graph)
-    snapshots = [_capture_mesh_state(mesh, destination_armature)
-                 for mesh in meshes]
-    reports = []
+    display_states = ([
+        _capture_display_rest_state(source_armature),
+        _capture_display_rest_state(destination_armature),
+    ] if _prepare_display else [])
     try:
+        if _prepare_display:
+            apply_human_display_rest(source_armature, source_graph)
+            apply_human_display_rest(destination_armature, destination_graph)
+        snapshots = [_capture_mesh_state(mesh, destination_armature)
+                     for mesh in meshes]
+        reports = []
         for mesh in meshes:
             reports.append(convert_mesh(
                 mesh, source_armature, destination_armature,
@@ -1364,8 +1517,9 @@ def convert_meshes(meshes, source_armature, destination_armature,
                 exact_reverse=exact_reverse,
                 _rollback_on_error=False, _prepare_display=False))
     except Exception:
-        for state in snapshots:
+        for state in locals().get('snapshots', ()):
             _restore_mesh_state(state)
+        _restore_display_rest_states(display_states)
         raise
     return {
         'meshes': len(reports),

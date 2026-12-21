@@ -1,16 +1,13 @@
 # GEM2 Engine Tools
 
-> [!IMPORTANT]
-> This `gem2_goh_tools` directory is the sole canonical runtime and development add-on. The sibling `gem2_mdl_tools` directory is a deprecated, inert archive retained only as the configured DSH working-directory anchor.
-
 Blender add-on for importing, editing, converting, and exporting GEM2 Engine assets used by
 **Call to Arms: Gates of Hell** and **Men of War: Assault Squad 2**.
 
-- Current add-on version: **1.3.18**
+- Current add-on version: **1.3.218**
 - Supported Blender version: **5.2 LTS**
 - UI languages: **中文 / English / Русский / Українська**
 - [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3774985290)
-- [GitHub Releases](https://github.com/BD5456/GEM2-MDL-Tools/releases)
+- [Download the Blender add-on](https://github.com/BD5456/GEM2-MDL-Tools/releases/latest) · [All releases](https://github.com/BD5456/GEM2-MDL-Tools/releases)
 - [Full Tutorial (EN, HTML)](https://bd5456.github.io/GEM2-MDL-Tools/) — 完整移植教程 / полное руководство / повний посібник
 
 中文：用于 GOH/MOWAS2 GEM2 模型、动画、碰撞体、材质和载具文件夹的 Blender
@@ -23,6 +20,26 @@ Blender add-on for importing, editing, converting, and exporting GEM2 Engine ass
 Українська: додаток Blender для імпорту, редагування й експорту моделей, анімацій,
 колізій, матеріалів і папок техніки GEM2 для GOH/MOWAS2, з автоматичним конвеєром
 PMX/MMD → скін солдата GOH.
+
+## What's new in 1.3.218
+
+**Renaming a native vehicle part now updates its PLY file and the MDL reference.**
+For example, rename a machine-gun mount to `gun_rot2__gun_rot2` and both selection
+and folder export write `gun_rot2__gun_rot2.ply`. Renaming does not rebind the
+part. To change the mount, edit the actual bone binding or weights.
+
+- An explicit object rename takes priority over a mesh data rename. Unchanged
+  parts retain their source filenames. Name conflicts get a numeric suffix.
+- Export preflight warns about suspected flipped faces. When the original
+  native triangles can be matched, the exporter repairs winding and corner
+  normals on the export copy, leaving the source mesh untouched.
+- Vehicle export can split joined meshes using live weights. To set up an
+  existing belt, select it and run **F3 → Set Up Track Scrolling on Selected Meshes**.
+
+中文：载具部件改名后，选中导出和整车导出都会同步更新 PLY 文件名与 MDL 引用。
+改名不会改变绑骨。导出前会提示疑似翻面；能匹配原生记录时仅修正导出副本。
+
+[Recent changes / 近期更新](RELEASE_NOTES.md) · [Manual model transfer](docs/GOH_Manual_Model_Transfer_and_Export_Tutorial.md) · [HS2 FBX](docs/HS2_FBX_Pipeline.md) · [NZ workflow](docs/NZ_Yuebai_Workflow_1_3_193.md)
 
 ## Features
 
@@ -129,7 +146,7 @@ vanilla placeholder resources.
 
 ## Installation
 
-1. Download the current add-on ZIP from the GitHub Release page.
+1. Download `gem2_engine_tools_v1.3.218.zip` from [GitHub Releases](https://github.com/BD5456/GEM2-MDL-Tools/releases/tag/v1.3.218), not the auto-generated source archive.
 2. In Blender 5.2 LTS, open `Edit > Preferences > Add-ons`.
 3. Choose `Install from Disk...` and select the downloaded ZIP.
 4. Enable **GEM2 Engine Tools**.
@@ -351,6 +368,8 @@ The `m61a5` conversion was regression-tested in the GOH editor without `APP_ERRO
 - `gem2_goh_tools/` - Blender add-on package
 - `locale/` - four-language UI strings
 - `samples/` - GOH/GFA and MOWAS2 skeleton/model templates
+- `presets/` - Blender FBX import presets
+- `tools/` - NZ import and source-building helpers
 - `diff_ply.py` - command-line PLY comparison utility
 
 Development-only backups, tests, personal path settings, bytecode, and cache files are excluded
