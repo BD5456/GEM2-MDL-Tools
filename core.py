@@ -2,6 +2,8 @@ import struct
 import re
 import os
 import json
+import math
+import tempfile
 import bpy
 from mathutils import Matrix, Vector
 from .i18n import _
@@ -25,26 +27,18 @@ unpack_ff = struct.Struct('<ff').unpack
 unpack_BBBB = struct.Struct('<BBBB').unpack
 
 # ── D3D9 Flexible Vertex Format flags ─────────────────────────
-D3DFVF_XYZ = 0x0002
-D3DFVF_XYZB1 = 0x0006
-D3DFVF_XYZB2 = 0x0008
-D3DFVF_XYZB3 = 0x000A
-D3DFVF_XYZB4 = 0x000C
-D3DFVF_XYZB5 = 0x000E
-D3DFVF_NORMAL = 0x0010
-D3DFVF_PSIZE = 0x0020
-D3DFVF_DIFFUSE = 0x0040
-D3DFVF_SPECULAR = 0x0080
-D3DFVF_TEX1 = 0x0100
-D3DFVF_TEX2 = 0x0200
-D3DFVF_TEX3 = 0x0300
-D3DFVF_TEX8 = 0x0800
-D3DFVF_LASTBETA_UBYTE4 = 0x1000
+from .fvf_layout import (
+    D3DFVF_XYZ, D3DFVF_XYZB1, D3DFVF_XYZB2, D3DFVF_XYZB3,
+    D3DFVF_XYZB4, D3DFVF_XYZB5, D3DFVF_NORMAL, D3DFVF_PSIZE,
+    D3DFVF_DIFFUSE, D3DFVF_SPECULAR, D3DFVF_TEX1, D3DFVF_TEX2,
+    D3DFVF_TEX3, D3DFVF_TEX8, D3DFVF_LASTBETA_UBYTE4, parse_fvf_layout,
+)
 
 # ── GEM2 mesh flags ───────────────────────────────────────────
 MESH_FLAG_TWO_SIDED = 0x0001
 MESH_FLAG_ALPHA = 0x0002
 MESH_FLAG_LIGHT = 0x0004
+MESH_FLAG_MIRRORED = 0x0040
 MESH_FLAG_SKINNED = 0x0010
 MESH_FLAG_BUMP = 0x0100
 MESH_FLAG_SPECULAR_COLOR = 0x0200
@@ -85,6 +79,69 @@ def blender_to_row33(mat):
     m = mat.transposed()
     return [[m[i][j] for j in range(3)] for i in range(3)]
 
+
+def resolve_link_collection(collection=None, context=None):
+    """Resolve the collection that importer-created objects should use.
+
+    ``bpy.context.collection`` is an editor/UI value.  It may be absent in
+    background execution or point at a stale collection override.  A caller
+    can pass a captured collection to keep an entire import batch together;
+    direct low-level callers retain the active-collection behavior when it is
+    valid for the current scene.
+    """
+    context = context or bpy.context
+    scene = getattr(context, 'scene', None)
+
+    if collection is not None:
+        # Importers create and then immediately operate on their objects through
+        # the active view layer.  An explicitly supplied collection that belongs
+        # only to another scene is therefore not a valid destination: linking an
+        # object there succeeds at the RNA level, but the following operator
+        # calls cannot select or edit that object in this view layer.  The old
+        # unconditional return made a cross-scene call appear to succeed while
+        # leaving a half-imported object in the inactive scene.
+        if scene is not None:
+            in_scene = (collection is scene.collection or
+                        any(candidate is collection for candidate in
+                            getattr(scene.collection, 'children_recursive', ())))
+            if not in_scene:
+                raise RuntimeError(
+                    'Import collection %r is not linked to the active Blender '
+                    'scene %r' % (getattr(collection, 'name', '<collection>'),
+                                  getattr(scene, 'name', '<scene>')))
+        return collection
+
+    candidate = getattr(context, 'collection', None)
+    if scene is not None and candidate is not None:
+        if (candidate is scene.collection or
+                candidate in getattr(scene.collection, 'children_recursive', ())):
+            return candidate
+    if scene is not None:
+        return scene.collection
+    fallback = getattr(bpy.context, 'scene', None)
+    return fallback.collection if fallback is not None else None
+
+
+def require_object_mode(context=None, operation='operation'):
+    """Reject context-sensitive work while another object is in Edit/Pose mode.
+
+    Low-level import helpers create and edit their own armatures.  Silently
+    forcing the current active object back to Object Mode would terminate an
+    unrelated user edit session and can leave a partially imported datablock
+    behind when Blender refuses the subsequent mode switch.  Callers that need
+    an operator context should fail before creating any new datablock instead.
+    """
+    context = context or bpy.context
+    active = getattr(getattr(context, 'view_layer', None), 'objects', None)
+    active = getattr(active, 'active', None)
+    mode = getattr(active, 'mode', 'OBJECT') if active is not None else 'OBJECT'
+    if mode != 'OBJECT':
+        name = getattr(active, 'name', '<active object>')
+        raise RuntimeError(
+            'Cannot %s while %s is in %s mode; leave that mode first'
+            % (operation, name, mode))
+    return active
+
 # ── String/binary utilities ────────────────────────────────────
 
 def read_string_with_length(f):
@@ -121,16 +178,9 @@ def read_string_at_p(file_bytes, p):
     return raw[:end].decode('ascii', errors='replace'), p
 
 def find_matching_brace(text, start):
-    """找到与 start 位置的 '{' 匹配的 '}' """
-    depth = 0
-    for i in range(start, len(text)):
-        if text[i] == '{':
-            depth += 1
-        elif text[i] == '}':
-            depth -= 1
-            if depth == 0:
-                return i
-    return -1
+    """Match an engine block without counting comments or quoted braces."""
+    from .engine_text import matching_brace
+    return matching_brace(text, start)
 
 # ── User settings persistence ──────────────────────────────────
 
@@ -185,23 +235,40 @@ def _load_settings():
     return data
 
 
-def _save_settings():
-    path = _get_settings_file()
-    temp_path = path + '.tmp'
+def _save_settings(settings=None, *, strict=False):
+    """Persist one complete candidate without publishing a partial JSON file.
+
+    Automatic path/panel updates remain best-effort. Explicit preset actions
+    use strict mode so their operator cannot report success after a disk error.
+    Unique temporary files also prevent concurrent Blender writers from sharing
+    (or deleting) each other's staging file.
+    """
+    temp_path = None
     try:
+        path = _get_settings_file()
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(temp_path, 'w', encoding='utf-8', newline='\n') as fh:
-            json.dump(_settings, fh, ensure_ascii=False, indent=2,
-                      sort_keys=True)
+        descriptor, temp_path = tempfile.mkstemp(
+            prefix='settings.', suffix='.tmp', dir=os.path.dirname(path))
+        with os.fdopen(descriptor, 'w', encoding='utf-8', newline='\n') as fh:
+            json.dump(_settings if settings is None else settings, fh,
+                      ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
             fh.write('\n')
+            fh.flush()
+            if strict:
+                os.fsync(fh.fileno())  # explicit actions, not every live slider tick
         os.replace(temp_path, path)
-    except OSError as exc:
+        return True
+    except (OSError, ValueError, TypeError) as exc:
+        if strict:
+            raise
+        print('[GEM2] user settings save failed: %s' % exc)
+        return False
+    finally:
         try:
-            if os.path.isfile(temp_path):
+            if temp_path is not None and os.path.isfile(temp_path):
                 os.remove(temp_path)
         except OSError:
             pass
-        print('[GEM2] user settings save failed: %s' % exc)
 
 
 _settings = _load_settings()
@@ -251,6 +318,8 @@ def clear_panel_settings(panel_id):
 def _clean_json_setting(value, depth=0):
     if depth > 6:
         raise ValueError('preset settings are nested too deeply')
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError('preset settings must contain finite numbers')
     if value is None or isinstance(value, (str, bool, int, float)):
         return value
     if isinstance(value, (list, tuple)):
@@ -282,22 +351,33 @@ def save_export_preset(name, values):
     name = str(name or '').strip()
     if not name or len(name) > 64 or any(ord(char) < 32 for char in name):
         raise ValueError('preset name must contain 1-64 printable characters')
+    if name.casefold() == '__none__':
+        raise ValueError('preset name __NONE__ is reserved for the empty selection')
     if not isinstance(values, dict):
         raise TypeError('preset settings must be a mapping')
-    existing = next((key for key in _settings['export_presets']
+    # Validate before removing an older case-insensitive spelling. Publish the
+    # candidate in memory only after its atomic on-disk replacement succeeds.
+    clean = _clean_json_setting(values)
+    presets = dict(_settings['export_presets'])
+    existing = next((key for key in presets
                      if key.casefold() == name.casefold()), None)
     if existing and existing != name:
-        del _settings['export_presets'][existing]
-    _settings['export_presets'][name] = _clean_json_setting(values)
-    _save_settings()
+        del presets[existing]
+    presets[name] = clean
+    candidate = dict(_settings, export_presets=presets)
+    _save_settings(candidate, strict=True)
+    _settings['export_presets'] = presets
 
 
 def delete_export_preset(name):
     name = str(name or '')
     if name not in _settings.get('export_presets', {}):
         return False
-    del _settings['export_presets'][name]
-    _save_settings()
+    presets = dict(_settings['export_presets'])
+    del presets[name]
+    candidate = dict(_settings, export_presets=presets)
+    _save_settings(candidate, strict=True)
+    _settings['export_presets'] = presets
     return True
 
 # ── Template armature loading ──────────────────────────────────
@@ -326,55 +406,3 @@ def load_template_armature(plugin_dir):
 
     print(_("core.template.loaded", name=arm_obj.name, count=len(arm_data.bones)))
     return arm_obj, arm_data
-
-# ── FVF parsing ────────────────────────────────────────────────
-
-def parse_fvf_layout(fvf_flags):
-    """解析 FVF 标志，返回各字段的偏移和大小"""
-    layout = {}
-    offset = 0
-
-    pos_size = 12
-    layout['POSITION'] = (offset, pos_size)
-    offset += pos_size
-
-    skin_bw_count = 0
-    fvf_xyz = fvf_flags & 0x0E
-    if fvf_xyz == D3DFVF_XYZB5:
-        skin_bw_count = 5
-    elif fvf_xyz == D3DFVF_XYZB4:
-        skin_bw_count = 4
-    elif fvf_xyz == D3DFVF_XYZB3:
-        skin_bw_count = 3
-    elif fvf_xyz == D3DFVF_XYZB2:
-        skin_bw_count = 2
-    elif fvf_xyz == D3DFVF_XYZB1:
-        skin_bw_count = 1
-    has_skin = skin_bw_count > 0
-    skin_size = skin_bw_count * 4
-    if has_skin:
-        layout['SKIN'] = (offset, skin_size)
-        offset += skin_size
-
-    if fvf_flags & D3DFVF_NORMAL:
-        layout['NORMAL'] = (offset, 12)
-        offset += 12
-
-    if fvf_flags & D3DFVF_PSIZE:
-        layout['PSIZE'] = (offset, 4)
-        offset += 4
-
-    if fvf_flags & D3DFVF_DIFFUSE:
-        layout['DIFFUSE'] = (offset, 4)
-        offset += 4
-
-    if fvf_flags & D3DFVF_SPECULAR:
-        layout['SPECULAR'] = (offset, 4)
-        offset += 4
-
-    tex_count = (fvf_flags >> 8) & 0x0F
-    if tex_count > 0:
-        layout['TEX'] = (offset, tex_count * 8)
-        offset += tex_count * 8
-
-    return layout, has_skin, offset

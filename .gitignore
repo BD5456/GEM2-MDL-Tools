@@ -10,3 +10,25 @@ __pycache__/
 .idea/
 .vscode/
 Thumbs.db
+
+# Local Blender projects, export output and build artifacts
+/Backups/
+/tmp/
+/temp/
+/outputs/
+/output/
+/dist/
+/build/
+/cache/
+/.venv/
+.ruff_cache/
+.pytest_cache/
+*.blend[0-9]*
+*.log
+*.bak
+*.tmp
+*.zip
+*.crdownload
+.env
+.env.*
+.DS_Store

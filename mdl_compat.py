@@ -10,7 +10,10 @@ import codecs
 import hashlib
 import os
 import re
+import tempfile
 
+from .engine_text import code_mask as _code_mask, matching_brace as _matching_brace
+from .export_files import filesystem_path, validate_destination
 
 TARGET_GOH = 'GOH'
 TARGET_MOWAS2 = 'MOWAS2'
@@ -22,68 +25,6 @@ _RESTORE_RE = re.compile(
     r'\r?\n[ \t]*;[ \t]*' + re.escape(_MARKER) +
     r'[ \t]+(?P<data>[A-Za-z0-9+/=]+)[ \t]*\r?\n'
     r'[ \t]*;[ \t]*' + re.escape(_MARKER_END) + r'[ \t]*\r?\n')
-
-
-def _code_mask(text):
-    """Mark positions outside quoted strings and semicolon comments."""
-    code = bytearray(b'\x01') * len(text)
-    in_string = False
-    in_comment = False
-    escaped = False
-    for index, char in enumerate(text):
-        if in_comment:
-            code[index] = 0
-            if char in '\r\n':
-                in_comment = False
-            continue
-        if in_string:
-            code[index] = 0
-            if escaped:
-                escaped = False
-            elif char == '\\':
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == ';':
-            code[index] = 0
-            in_comment = True
-        elif char == '"':
-            code[index] = 0
-            in_string = True
-    return code
-
-
-def _matching_brace(text, start):
-    depth = 0
-    in_string = False
-    in_comment = False
-    escaped = False
-    for index in range(start, len(text)):
-        char = text[index]
-        if in_comment:
-            if char in '\r\n':
-                in_comment = False
-            continue
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == '\\':
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == ';':
-            in_comment = True
-        elif char == '"':
-            in_string = True
-        elif char == '{':
-            depth += 1
-        elif char == '}':
-            depth -= 1
-            if depth == 0:
-                return index
-    return -1
 
 
 def _relative_brace_depth(text, start, end):
@@ -145,36 +86,18 @@ def _live_event_count(text):
 
 
 def _validate_structure(text):
+    mask = _code_mask(text)
     depth = 0
-    in_string = False
-    in_comment = False
-    escaped = False
     for index, char in enumerate(text):
-        if in_comment:
-            if char in '\r\n':
-                in_comment = False
+        if not mask[index]:
             continue
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == '\\':
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == ';':
-            in_comment = True
-        elif char == '"':
-            in_string = True
-        elif char == '{':
+        if char == '{':
             depth += 1
         elif char == '}':
             depth -= 1
             if depth < 0:
                 raise ValueError('Unexpected closing MDL brace at byte %d'
                                  % index)
-    if in_string:
-        raise ValueError('Unclosed quoted string in MDL')
     if depth:
         raise ValueError('Unbalanced MDL braces: depth %d' % depth)
 
@@ -268,24 +191,33 @@ def convert_mdl_text(text, target):
 def convert_mdl_file(filepath, target):
     """Convert an MDL file in place and return a serializable report."""
     filepath = os.path.abspath(filepath)
-    with open(filepath, 'rb') as handle:
+    validate_destination(os.path.dirname(filepath), os.path.basename(filepath))
+    with open(filesystem_path(filepath), 'rb') as handle:
         original_bytes = handle.read()
-    has_bom = original_bytes.startswith(codecs.BOM_UTF8)
+    if original_bytes.startswith(codecs.BOM_UTF16_LE):
+        source_encoding = 'utf-16-le'
+    elif original_bytes.startswith(codecs.BOM_UTF16_BE):
+        source_encoding = 'utf-16-be'
+    else:
+        source_encoding = 'utf-8'
+    has_bom = (source_encoding == 'utf-8'
+               and original_bytes.startswith(codecs.BOM_UTF8))
     payload = original_bytes[len(codecs.BOM_UTF8):] if has_bom else original_bytes
-    text = payload.decode('utf-8', errors='surrogateescape')
+    text = payload.decode(source_encoding, errors='surrogateescape')
     converted, report = convert_mdl_text(text, target)
-    converted_bytes = converted.encode('utf-8', errors='surrogateescape')
+    converted_bytes = converted.encode(source_encoding, errors='surrogateescape')
     if has_bom:
         converted_bytes = codecs.BOM_UTF8 + converted_bytes
     if converted_bytes != original_bytes:
-        temporary = filepath + '.compat.tmp'
+        descriptor, temporary = tempfile.mkstemp(prefix='.gem2_mdl_', suffix='.tmp',
+            dir=filesystem_path(os.path.dirname(filepath)))
         try:
-            with open(temporary, 'wb') as handle:
+            with os.fdopen(descriptor, 'wb') as handle:
                 handle.write(converted_bytes)
-            os.replace(temporary, filepath)
+            os.replace(filesystem_path(temporary), filesystem_path(filepath))
         finally:
-            if os.path.exists(temporary):
-                os.remove(temporary)
+            if os.path.exists(filesystem_path(temporary)):
+                os.remove(filesystem_path(temporary))
     report.update({
         'filepath': filepath,
         'before_sha256': hashlib.sha256(original_bytes).hexdigest(),

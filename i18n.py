@@ -18,7 +18,7 @@ Usage:
 import os
 import json
 
-__all__ = ("_", "LANG", "available_langs")
+__all__ = ("_", "_rna", "LANG", "available_langs")
 
 _LOCALE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "locale")
 _CACHE = {}
@@ -88,13 +88,24 @@ def _load_locale(lang):
     data = {}
     if os.path.isfile(path):
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            with open(path, "r", encoding="utf-8-sig") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data = {key: value for key, value in loaded.items()
+                        if isinstance(value, str)}
         except Exception:
             pass
 
     _CACHE[lang] = data
     return data
+
+
+def _locale_text(key, lang):
+    """Resolve an explicit locale with the same safe English fallback as _()."""
+    strings = _load_locale(lang)
+    if key in strings:
+        return strings[key]
+    return _load_locale(_FALLBACK_LANG).get(key, key)
 
 
 def _(key, **kwargs):
@@ -107,18 +118,7 @@ def _(key, **kwargs):
     detected = _detect_language()
     if detected != LANG:
         LANG = detected
-    lang = LANG
-    strings = _load_locale(lang)
-
-    if key in strings:
-        text = strings[key]
-    else:
-        # Fallback to English
-        if lang != _FALLBACK_LANG:
-            fallback = _load_locale(_FALLBACK_LANG)
-            text = fallback.get(key, key)
-        else:
-            text = key
+    text = _locale_text(key, LANG)
 
     if kwargs:
         try:
@@ -127,6 +127,19 @@ def _(key, **kwargs):
             pass
 
     return text
+
+
+def _rna(key):
+    """Return the stable English RNA string used as a translation key.
+
+    Blender stores a property's registration-time ``name`` and
+    ``description`` in RNA.  Properties that also register a dynamic
+    ``bpy.app.translations`` dictionary must use the English source text as
+    that key; passing the current UI language here would make the key change
+    when the add-on is reloaded and the dynamic translation would stop
+    matching.  Ordinary UI text should continue to use :func:`_`.
+    """
+    return _locale_text(key, _FALLBACK_LANG)
 
 
 # Detect language once at module load

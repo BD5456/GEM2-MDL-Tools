@@ -1,5 +1,6 @@
 """On-demand access to packed GOH resources without unpacking whole PAK files."""
 import hashlib
+import binascii
 import os
 import posixpath
 import re
@@ -7,6 +8,9 @@ import shutil
 import tempfile
 import threading
 import zipfile
+
+from .texture_resources import (texture_candidate_names, texture_family_member,
+                                texture_reference_parts)
 
 
 _TEXTURE_EXTENSIONS = (
@@ -80,10 +84,7 @@ def _member_candidates(reference):
     normalized = _normalize_member_reference(reference)
     if not normalized:
         return []
-    extension = posixpath.splitext(normalized)[1].casefold()
-    if extension:
-        return [normalized]
-    return [normalized + extension for extension in _TEXTURE_EXTENSIONS]
+    return texture_candidate_names(normalized, _TEXTURE_EXTENSIONS)
 
 
 def _candidate_archives(resource_root, normalized_reference):
@@ -108,40 +109,61 @@ def _candidate_archives(resource_root, normalized_reference):
     return result
 
 
-def _archive_fingerprint(filepath):
-    stat = os.stat(filepath)
-    payload = '%s\0%d\0%d' % (
-        os.path.normcase(os.path.abspath(filepath)),
-        stat.st_size,
-        stat.st_mtime_ns,
-    )
-    return hashlib.sha1(payload.encode('utf-8')).hexdigest()[:20]
+def _directory_digest(stream, start):
+    stream.seek(start)
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b''):
+        digest.update(block)
+    return digest.hexdigest()
 
 
-def _archive_index(filepath):
-    stat = os.stat(filepath)
-    cache_key = (
-        os.path.normcase(os.path.abspath(filepath)),
-        stat.st_size,
-        stat.st_mtime_ns,
-    )
-    with _CACHE_LOCK:
-        cached = _ARCHIVE_INDEX_CACHE.get(cache_key)
+def _archive_snapshot(filepath):
+    """Revalidate central-directory bytes even for unchanged file stats.
+
+    ZipFile validates/normalizes start_dir for ZIP64 and prepended archives.
+    Keep that bounded directory offset with the cached index, so subsequent
+    checks hash metadata only, not multi-gigabyte compressed texture payloads,
+    and do not reparse unchanged ZipInfo records.
+    """
+    with open(filepath, 'rb') as stream:
+        stat = os.fstat(stream.fileno())
+        cache_key = (os.path.normcase(os.path.abspath(filepath)),
+                     stat.st_size, stat.st_mtime_ns)
+        with _CACHE_LOCK:
+            cached = _ARCHIVE_INDEX_CACHE.get(cache_key)
         if cached is not None:
-            return cached
-    with zipfile.ZipFile(filepath, 'r') as archive:
-        index = {
-            info.filename.replace('\\', '/').lstrip('/').casefold(): info
-            for info in archive.infolist()
-            if not info.is_dir()
-        }
+            digest = _directory_digest(stream, cached['directory_start'])
+            if digest == cached['directory_sha256']:
+                return cached
+        stream.seek(0)
+        with zipfile.ZipFile(stream, 'r') as archive:
+            index = {
+                info.filename.replace('\\', '/').lstrip('/').casefold(): info
+                for info in archive.infolist()
+                if not info.is_dir()
+            }
+            start = archive.start_dir
+            if not 0 <= start <= stat.st_size:
+                raise zipfile.BadZipFile('Invalid packed central-directory span')
+            digest = _directory_digest(stream, start)
+        identity = '%s\0%d\0%d\0%s' % (*cache_key, digest)
+        record = {'index': index, 'directory_start': start, 'directory_sha256': digest,
+                  'fingerprint': hashlib.sha256(identity.encode('utf-8')).hexdigest()[:24]}
     with _CACHE_LOCK:
         stale = [key for key in _ARCHIVE_INDEX_CACHE
                  if key[0] == cache_key[0] and key != cache_key]
         for key in stale:
             _ARCHIVE_INDEX_CACHE.pop(key, None)
-        _ARCHIVE_INDEX_CACHE[cache_key] = index
-    return index
+        _ARCHIVE_INDEX_CACHE[cache_key] = record
+    return record
+
+
+def _archive_fingerprint(filepath):
+    return _archive_snapshot(filepath)['fingerprint']
+
+
+def _archive_index(filepath):
+    return _archive_snapshot(filepath)['index']
 
 
 def _find_packed_member(reference, search_paths):
@@ -167,11 +189,11 @@ def _cache_root():
     return os.path.join(local, 'gem2_goh_tools', 'asset-cache')
 
 
-def _cached_member_path(archive_path, info):
+def _cached_member_path(archive_path, info, *, fingerprint=None):
     relative = _normalize_member_reference(info.filename)
     if not relative:
         raise RuntimeError('Unsafe PAK member path: %s' % info.filename)
-    root = os.path.join(_cache_root(), _archive_fingerprint(archive_path))
+    root = os.path.join(_cache_root(), fingerprint or _archive_fingerprint(archive_path))
     destination = os.path.abspath(os.path.join(
         root, *relative.split('/')))
     if os.path.commonpath((root, destination)) != os.path.abspath(root):
@@ -179,9 +201,64 @@ def _cached_member_path(archive_path, info):
     return destination
 
 
+def packed_cache_member(filepath):
+    """An exact virtual member in a recognized old/new cache layout, or None.
+
+    This identifies paths only. Callers must separately prove the imported
+    contract and content; equal basenames or arbitrary cache folders do not
+    establish that an Image is an unchanged native resource.
+    """
+    if not filepath:
+        return None
+    base = os.path.normcase(os.path.realpath(_cache_root()))
+    target = os.path.normcase(os.path.realpath(filepath))
+    try:
+        if os.path.commonpath((base, target)) != base:
+            return None
+        relative = os.path.relpath(target, base).replace('\\', '/')
+    except ValueError:
+        return None
+    folder, separator, member = relative.partition('/')
+    if not separator or re.fullmatch(r'(?:[0-9a-f]{20}|[0-9a-f]{24})', folder) is None:
+        return None
+    normalized = _normalize_member_reference(member)
+    return normalized.casefold() if normalized else None
+
+
+def legacy_packed_texture_path(reference, search_paths=()):
+    """Derive the old stat-only path for this exact current archive member.
+
+    No extraction, mutation or authorization occurs here. A legacy scene may
+    use this spelling only when its original full import signature verifies
+    current source bytes with that spelling (including their SHA-256 digest).
+    """
+    found = _find_packed_member(reference, search_paths)
+    if found is None:
+        return None
+    archive_path, info, _index = found
+    stat = os.stat(archive_path)
+    identity = '%s\0%d\0%d' % (os.path.normcase(os.path.abspath(archive_path)),
+                                 stat.st_size, stat.st_mtime_ns)
+    old = hashlib.sha1(identity.encode('utf-8')).hexdigest()[:20]
+    return _cached_member_path(archive_path, info, fingerprint=old)
+
+
+def _cached_member_matches(destination, info):
+    try:
+        if not os.path.isfile(destination) or os.path.getsize(destination) != info.file_size:
+            return False
+        checksum = 0
+        with open(destination, 'rb') as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b''):
+                checksum = binascii.crc32(block, checksum)
+        return checksum & 0xffffffff == info.CRC
+    except OSError:
+        return False
+
+
 def _extract_member(archive_path, info):
     destination = _cached_member_path(archive_path, info)
-    if os.path.isfile(destination) and os.path.getsize(destination) == info.file_size:
+    if _cached_member_matches(destination, info):
         return destination
     os.makedirs(os.path.dirname(destination), exist_ok=True)
     temporary = destination + '.tmp.%d.%d' % (
@@ -212,24 +289,37 @@ def resolve_packed_texture(reference, search_paths=()):
         return None
 
 
-def packed_texture_variants(reference, search_paths=()):
-    """Extract ``#variant`` siblings for a packed texture reference."""
+def packed_texture_variants(reference, search_paths=(), *, source_path=None):
+    """Extract a family, optionally tied to the caller's verified cache member.
+
+    Native exporters must not obtain a similarly named family's variants from
+    another archive/member. Content provenance is still the caller's guard;
+    a legacy cache spelling alone does not authorize an imported Image.
+    """
     found = _find_packed_member(reference, search_paths)
     if found is None:
+        if source_path is not None:
+            raise ValueError('Verified packed texture no longer resolves: %s' % reference)
         return []
     archive_path, info, index = found
+    if source_path is not None:
+        expected = [_cached_member_path(archive_path, info),
+                    legacy_packed_texture_path(reference, search_paths)]
+        owned = os.path.normcase(os.path.realpath(source_path))
+        if owned not in {os.path.normcase(os.path.realpath(path))
+                         for path in expected if path is not None}:
+            raise ValueError('Packed texture family does not own the verified source: %s'
+                             % reference)
     member = info.filename.replace('\\', '/').lstrip('/')
-    stem, extension = posixpath.splitext(member)
-    base_stem = stem.split('#', 1)[0]
-    prefix = (base_stem + '#').casefold()
-    extension_key = extension.casefold()
+    stem, _extension = texture_reference_parts(member)
+    direct_variant = '#' in posixpath.basename(stem)
     variants = []
     seen = set()
     for key, candidate in sorted(index.items()):
         candidate_name = candidate.filename.replace('\\', '/').lstrip('/')
-        candidate_stem, candidate_extension = posixpath.splitext(candidate_name)
-        if (candidate_stem.casefold().startswith(prefix) and
-                candidate_extension.casefold() == extension_key):
+        candidate_stem, _candidate_extension = texture_reference_parts(candidate_name)
+        if (texture_family_member(member, candidate_name)
+                and (direct_variant or '#' in posixpath.basename(candidate_stem))):
             identity = candidate.filename.casefold()
             if identity in seen:
                 continue

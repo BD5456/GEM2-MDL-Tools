@@ -25,6 +25,7 @@ Usage:
 """
 
 import bpy
+from .i18n import _
 import os
 import math
 import time
@@ -50,6 +51,92 @@ _FACE_UV_V_OFFSET = 0.65
 _UV_REGION_GAP = 0.10
 
 
+def _object_is_live(obj):
+    try:
+        return obj is not None and bpy.data.objects.get(obj.name) == obj
+    except (ReferenceError, AttributeError):
+        return False
+
+
+def _capture_pipeline_context(mesh_obj):
+    active = bpy.context.view_layer.objects.active
+    armature_data = {}
+    for mod in mesh_obj.modifiers:
+        if mod.type == 'ARMATURE' and mod.object is not None:
+            data = mod.object.data
+            armature_data[data.as_pointer()] = (data, data.pose_position)
+    armature = mesh_obj.find_armature()
+    if armature is not None:
+        data = armature.data
+        armature_data[data.as_pointer()] = (data, data.pose_position)
+    return {
+        'active': active,
+        'selected': tuple(bpy.context.selected_objects),
+        'mode': active.mode if active is not None else 'OBJECT',
+        'armatures': tuple(armature_data.values()),
+    }
+
+
+def _restore_pipeline_context(state):
+    active = bpy.context.view_layer.objects.active
+    if _object_is_live(active) and active.mode != 'OBJECT':
+        try:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        except RuntimeError as error:
+            print(f"[Pipeline] Warning: could not leave temporary mode: {error}")
+    for data, pose_position in state['armatures']:
+        try:
+            data.pose_position = pose_position
+        except (ReferenceError, RuntimeError) as error:
+            print(f"[Pipeline] Warning: could not restore rig pose: {error}")
+    for obj in bpy.context.view_layer.objects:
+        try:
+            obj.select_set(False)
+        except RuntimeError:
+            pass
+    for obj in state['selected']:
+        if _object_is_live(obj) and obj.name in bpy.context.view_layer.objects:
+            try:
+                obj.select_set(True)
+            except RuntimeError:
+                pass
+    active = state['active']
+    if _object_is_live(active) and active.name in bpy.context.view_layer.objects:
+        bpy.context.view_layer.objects.active = active
+        if state['mode'] != 'OBJECT':
+            try:
+                bpy.ops.object.mode_set(mode=state['mode'])
+            except RuntimeError as error:
+                print(f"[Pipeline] Warning: could not restore {state['mode']} mode: {error}")
+    else:
+        bpy.context.view_layer.objects.active = None
+    bpy.context.view_layer.update()
+
+
+def _resolve_bake_target(lowpoly_obj, merged_mat=None, baked_img=None):
+    """Resolve only datablocks attached to this task's lowpoly object."""
+    if not _object_is_live(lowpoly_obj):
+        return None, None, None
+    materials = tuple(mat for mat in lowpoly_obj.data.materials if mat is not None)
+    if merged_mat is None:
+        if len(materials) != 1:
+            return None, None, None
+        merged_mat = materials[0]
+    if merged_mat not in materials or not merged_mat.use_nodes:
+        return None, None, None
+    nodes = merged_mat.node_tree.nodes
+    image_nodes = [node for node in nodes if node.type == 'TEX_IMAGE' and node.image]
+    if baked_img is not None:
+        node = next((node for node in image_nodes if node.image == baked_img), None)
+    elif nodes.active in image_nodes:
+        node = nodes.active
+    else:
+        node = image_nodes[0] if len(image_nodes) == 1 else None
+    if node is None:
+        return None, None, None
+    return merged_mat, node.image, node
+
+
 # ═══════════════════════════════════════════════════════════════
 #  Phase 1: Data backup & highpoly protection
 # ═══════════════════════════════════════════════════════════════
@@ -61,8 +148,12 @@ def phase1_backup(mesh_obj):
     mesh_obj.select_set(True)
     bpy.context.view_layer.objects.active = mesh_obj
 
-    bpy.ops.object.duplicate()
+    original_name = mesh_obj.name
+    result = bpy.ops.object.duplicate()
     highpoly = bpy.context.active_object
+    if 'FINISHED' not in result or highpoly == mesh_obj:
+        raise RuntimeError("Could not create an independent highpoly backup")
+    highpoly['_gem2_decimate_source_name'] = original_name
 
     mesh_obj.select_set(True)
 
@@ -454,9 +545,9 @@ def _mof_unwrap(mesh_obj, mof_exe):
             return False
 
         imp_obj = imported[0]
+        imp_mesh = imp_obj.data
 
-        mesh_obj = bpy.data.objects.get(mesh_name)
-        if mesh_obj is None:
+        if not _object_is_live(mesh_obj):
             print(f"[P3] [Warning] {mesh_name} removed during import — aborting")
             bpy.data.objects.remove(imp_obj, do_unlink=True)
             return False
@@ -525,9 +616,9 @@ def _mof_unwrap(mesh_obj, mof_exe):
             pass
 
 def _build_merged_material(texture_name="Baked_Diffuse.png", image_size=4096):
-    mat = bpy.data.materials.get("Merged_Material")
-    if mat is None:
-        mat = bpy.data.materials.new(name="Merged_Material")
+    # Blender assigns unique names; an earlier task or source material must not
+    # be cleared or have its pixels replaced by a later task.
+    mat = bpy.data.materials.new(name="Merged_Material")
     mat.use_nodes = True
 
     nodes = mat.node_tree.nodes
@@ -554,15 +645,13 @@ def _build_merged_material(texture_name="Baked_Diffuse.png", image_size=4096):
     principled_node.inputs['Roughness'].default_value = 0.8
     principled_node.inputs['Specular IOR Level'].default_value = 0.2
 
-    img = bpy.data.images.get(texture_name)
-    if img is None:
-        img = bpy.data.images.new(
-            name=texture_name,
-            width=image_size,
-            height=image_size,
-            alpha=True,
-            float_buffer=False,
-        )
+    img = bpy.data.images.new(
+        name=texture_name,
+        width=image_size,
+        height=image_size,
+        alpha=True,
+        float_buffer=False,
+    )
     img.colorspace_settings.name = 'sRGB'
     tex_image_node.image = img
 
@@ -647,9 +736,8 @@ def phase3_rebuild_uv_and_material(mesh_obj):
                 print(f"[P3] [Warning] Body MoF failed")
 
         if not mof_ok:
-            body_obj = bpy.data.objects.get(body_obj.name)
-            if body_obj is None:
-                body_obj = bpy.data.objects.get("_lowpoly_TARGET")
+            if not _object_is_live(body_obj):
+                raise RuntimeError("This task's body mesh was removed during UV remapping")
             if body_obj:
                 bpy.ops.object.select_all(action='DESELECT')
                 body_obj.select_set(True)
@@ -762,17 +850,8 @@ def phase3_rebuild_uv_and_material(mesh_obj):
             mesh_obj.data.update()
         _mark_face_vertex_group(mesh_obj, set(range(len(mesh_obj.data.polygons))))
 
-    mesh_obj = bpy.data.objects.get(mesh_obj.name)
-    if mesh_obj is None:
-        mesh_obj = bpy.data.objects.get("_lowpoly_TARGET")
-    if mesh_obj is None:
-        for o in bpy.data.objects:
-            if o.type == 'MESH' and o.name not in ('_highpoly_SOURCE',):
-                mesh_obj = o
-                break
-    if mesh_obj is None:
-        print(f"[P3] [Error] No mesh - aborting")
-        return None, 0, 0
+    if not _object_is_live(mesh_obj):
+        raise RuntimeError("This task's lowpoly mesh was removed during UV remapping")
 
     merged_mat, merged_img, merged_tex = _build_merged_material()
     mesh_obj.data.materials.clear()
@@ -982,16 +1061,46 @@ def _setup_cycles_gpu():
 
 def _restore_render_settings(old_engine, old_device, old_samples, old_bake_margin):
     bpy.context.scene.render.engine = old_engine
-    if old_engine == 'CYCLES':
-        bpy.context.scene.cycles.samples = old_samples
-        try:
-            bpy.context.scene.cycles.device = old_device
-        except Exception:
-            pass
+    bpy.context.scene.cycles.samples = old_samples
+    try:
+        bpy.context.scene.cycles.device = old_device
+    except Exception:
+        pass
     try:
         bpy.context.scene.render.bake.margin = old_bake_margin
     except AttributeError:
         pass
+
+
+def _capture_bake_settings():
+    scene = bpy.context.scene
+    state = {
+        'scene': scene,
+        'engine': scene.render.engine,
+        'device': scene.cycles.device,
+        'samples': scene.cycles.samples,
+        'bake': {name: getattr(scene.render.bake, name) for name in (
+            'margin', 'margin_type', 'cage_extrusion', 'max_ray_distance',
+            'use_clear') if hasattr(scene.render.bake, name)},
+    }
+    try:
+        prefs = bpy.context.preferences.addons['cycles'].preferences
+        state['preferences'] = (prefs, prefs.compute_device_type)
+    except (KeyError, AttributeError):
+        pass
+    return state
+
+
+def _restore_bake_settings(state):
+    scene = state['scene']
+    scene.cycles.samples = state['samples']
+    scene.cycles.device = state['device']
+    for name, value in state['bake'].items():
+        setattr(scene.render.bake, name, value)
+    if 'preferences' in state:
+        prefs, compute_type = state['preferences']
+        prefs.compute_device_type = compute_type
+    scene.render.engine = state['engine']
 
 
 def _fix_face_orientation(mesh_obj):
@@ -1209,41 +1318,41 @@ def _cleanup_temp_highpoly(hp_face, hp_body, original_obj):
     target.hide_viewport = True
     target.hide_render = True
 
-def phase4_bake(lowpoly_obj, highpoly_obj, face_poly_count, body_poly_count):
+def phase4_bake(lowpoly_obj, highpoly_obj, face_poly_count, body_poly_count,
+                merged_mat=None, baked_img=None):
     print("\n-- [P4] Diffuse Texture Bake --")
-    merged_mat = bpy.data.materials.get("Merged_Material")
-    if merged_mat is None or not merged_mat.use_nodes:
-        print("[P4] [Warning] No Merged_Material - nothing to bake")
-        return True
+    merged_mat, baked_img, baked_node = _resolve_bake_target(
+        lowpoly_obj, merged_mat, baked_img)
+    if merged_mat is None or baked_img is None:
+        print("[P4] [Error] This task has no material/image bake target")
+        return False
 
-    if highpoly_obj is None or highpoly_obj.name not in bpy.data.objects:
+    if not _object_is_live(highpoly_obj) or highpoly_obj == lowpoly_obj:
         print("[P4] [Error] Highpoly source not found - cannot bake")
         return False
-
-    lp_face_polys_vg = _find_face_polys_by_vg(lowpoly_obj, "_face_protected")
-    lp_face_polys_uv = _find_face_polys_by_uv(lowpoly_obj)
-    lp_face_polys = lp_face_polys_vg | lp_face_polys_uv
-    has_face = len(lp_face_polys) > 0
-    print(f"[P4] Face polys: VG={len(lp_face_polys_vg)} UV={len(lp_face_polys_uv)} union={len(lp_face_polys)}")
-    print(f"[P4] Face pixel copy will use VG-only ({len(lp_face_polys_vg)} polys) to avoid body polys with face UVs")
-
-    _fix_face_orientation(lowpoly_obj)
-    (old_engine, old_device, old_samples, old_bake_margin) = _setup_cycles_gpu()
-
-    baked_img = None
-    for node in merged_mat.node_tree.nodes:
-        if node.type == 'TEX_IMAGE':
-            merged_mat.node_tree.nodes.active = node
-            node.select = True
-            baked_img = node.image
-            break
-
-    if baked_img is None:
-        print("[P4] [Error] No baked image found")
-        _restore_render_settings(old_engine, old_device, old_samples, old_bake_margin)
+    if min(baked_img.size) <= 0:
+        print("[P4] [Error] This task's bake image has no pixel buffer")
         return False
 
+    context_state = _capture_pipeline_context(lowpoly_obj)
+    render_state = _capture_bake_settings()
+    visibility = tuple((obj, obj.hide_viewport, obj.hide_render)
+                       for obj in (lowpoly_obj, highpoly_obj))
+
     try:
+        active = bpy.context.active_object
+        if active is not None and active.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        lp_face_polys_vg = _find_face_polys_by_vg(lowpoly_obj, "_face_protected")
+        lp_face_polys_uv = _find_face_polys_by_uv(lowpoly_obj)
+        lp_face_polys = lp_face_polys_vg | lp_face_polys_uv
+        has_face = len(lp_face_polys) > 0
+        print(f"[P4] Face polys: VG={len(lp_face_polys_vg)} UV={len(lp_face_polys_uv)} union={len(lp_face_polys)}")
+        print(f"[P4] Face pixel copy will use VG-only ({len(lp_face_polys_vg)} polys) to avoid body polys with face UVs")
+        _fix_face_orientation(lowpoly_obj)
+        _setup_cycles_gpu()
+        merged_mat.node_tree.nodes.active = baked_node
+        baked_node.select = True
         print("[P4] Baking ALL polys via Cycles (selected_to_active)...")
 
         np = _get_np()
@@ -1263,11 +1372,14 @@ def phase4_bake(lowpoly_obj, highpoly_obj, face_poly_count, body_poly_count):
         lowpoly_obj.select_set(True)
         bpy.context.view_layer.objects.active = lowpoly_obj
 
-        bpy.ops.object.bake(
+        result = bpy.ops.object.bake(
             type='DIFFUSE', pass_filter={'COLOR'},
             use_selected_to_active=True, margin=12,
             cage_extrusion=0.05, max_ray_distance=0.1,
         )
+        if 'FINISHED' not in result:
+            print("[P4] [Error] Cycles cancelled the bake")
+            return False
         print("[P4] Cycles bake complete (all polys)")
 
         bpy.ops.object.select_all(action='DESELECT')
@@ -1287,30 +1399,69 @@ def phase4_bake(lowpoly_obj, highpoly_obj, face_poly_count, body_poly_count):
             else:
                 print("[P4] [Warning] Face pixel copy returned 0 - face stays as Cycles bake")
 
+        pixels = np.array(baked_img.pixels[:]).reshape((-1, 4))
+        nb = int(np.sum(np.max(pixels[:, :3], axis=1) > 0.02))
+        print(f"[P4] Non-black: {nb}/{len(pixels)} ({nb / len(pixels) * 100:.1f}%)")
+        return True
     except Exception as e:
         print(f"[P4] Error: {e}")
         import traceback
         traceback.print_exc()
-        bpy.ops.object.mode_set(mode='OBJECT')
-        try:
-            highpoly_obj.hide_viewport = True
-            highpoly_obj.hide_render = True
-        except Exception:
-            pass
-        _restore_render_settings(old_engine, old_device, old_samples, old_bake_margin)
         return False
+    finally:
+        for obj, hide_viewport, hide_render in visibility:
+            if _object_is_live(obj):
+                obj.hide_viewport = hide_viewport
+                obj.hide_render = hide_render
+        try:
+            _restore_bake_settings(render_state)
+        finally:
+            _restore_pipeline_context(context_state)
 
-    _restore_render_settings(old_engine, old_device, old_samples, old_bake_margin)
 
-    pixels = np.array(baked_img.pixels[:]).reshape((-1, 4))
-    nb = int(np.sum(np.max(pixels[:, :3], axis=1) > 0.02))
-    print(f"[P4] Non-black: {nb}/{len(pixels)} ({nb / len(pixels) * 100:.1f}%)")
+def _save_baked_image(baked_img, output_dir=None):
+    blend_dir = output_dir or os.path.dirname(bpy.data.filepath) or os.path.expanduser("~")
+    base = os.path.basename(baked_img.name)
+    if base.lower().endswith('.png'):
+        base = base[:-4]
+    base = bpy.path.clean_name(base)
+    out_path = os.path.join(blend_dir, base + '.png')
+    index = 1
+    while os.path.lexists(out_path):
+        out_path = os.path.join(blend_dir, '%s_%03d.png' % (base, index))
+        index += 1
+    try:
+        os.makedirs(blend_dir, exist_ok=True)
+        baked_img.file_format = 'PNG'
+        try:
+            baked_img.save_render(out_path)
+        except Exception:
+            baked_img.filepath_raw = out_path
+            baked_img.save()
+        if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+            raise RuntimeError("Saving the bake did not produce a nonempty image")
+        baked_img.filepath_raw = out_path
+        print(f"[P5] [Success] {baked_img.name} → {out_path}")
+        return out_path
+    except Exception as error:
+        print(f"[P5] [Error] Could not save this task's baked image: {error}")
+        return None
 
-    return True
 
-
-def phase5_cleanup(lowpoly_obj, highpoly_obj):
+def phase5_cleanup(lowpoly_obj, highpoly_obj, merged_mat=None, baked_img=None,
+                   output_dir=None):
     print("\n── [P5] Cleanup ──")
+
+    merged_mat, baked_img, _node = _resolve_bake_target(
+        lowpoly_obj, merged_mat, baked_img)
+    if (merged_mat is None or baked_img is None or not baked_img.has_data
+            or not _object_is_live(highpoly_obj) or highpoly_obj == lowpoly_obj):
+        print("[P5] [Error] Incomplete task output; highpoly backup retained")
+        return False
+    # Persist the exact task image before deleting the only full-resolution copy.
+    if not _save_baked_image(baked_img, output_dir):
+        print("[P5] [Error] Output was not saved; highpoly backup retained")
+        return False
 
     # Delete highpoly source
     highpoly_data = highpoly_obj.data
@@ -1328,41 +1479,13 @@ def phase5_cleanup(lowpoly_obj, highpoly_obj):
         except Exception:
             pass
 
-    # Delete orphan materials
-    removed_mats = 0
-    for mat in list(bpy.data.materials):
-        if mat.users == 0:
-            try:
-                bpy.data.materials.remove(mat)
-                removed_mats += 1
-            except Exception:
-                pass
-    if removed_mats:
-        print(f"[P5] [Success] Removed {removed_mats} orphan material(s)")
+    # Source and unrelated orphan materials belong to the user, not this task.
 
     # Remove _face_protected vertex group (no longer needed after baking)
     face_vg = lowpoly_obj.vertex_groups.get("_face_protected")
     if face_vg:
         lowpoly_obj.vertex_groups.remove(face_vg)
         print(f"[P5] [Success] Removed _face_protected vertex group")
-
-    # Save Baked_Diffuse.png
-    blend_dir = os.path.dirname(bpy.data.filepath) or os.path.expanduser("~")
-    for img in bpy.data.images:
-        if "Baked_Diffuse" in img.name and img.has_data:
-            out_path = os.path.join(blend_dir, "Baked_Diffuse.png")
-            try:
-                img.file_format = 'PNG'
-                img.save_render(out_path)
-                print(f"[P5] [Success] Baked_Diffuse.png → {out_path}")
-            except Exception:
-                try:
-                    img.filepath_raw = out_path
-                    img.save()
-                    print(f"[P5] [Success] Baked_Diffuse.png saved via save()")
-                except Exception:
-                    pass
-            break
 
     # Final stats
     nv = len(lowpoly_obj.data.vertices)
@@ -1382,27 +1505,20 @@ def phase5_cleanup(lowpoly_obj, highpoly_obj):
           f"({'Yes' if nm == 1 else 'CHECK'})")
     print(f"[P5]   □ 面部分离减面保护")
     # Non-black check
-    merged_mat = bpy.data.materials.get("Merged_Material")
-    if merged_mat and merged_mat.use_nodes:
-        for node in merged_mat.node_tree.nodes:
-            if node.type == 'TEX_IMAGE' and node.image:
-                img = node.image
-                if img and img.size[0] > 0 and img.size[1] > 0:
-                    pixels = _get_np().array(img.pixels[:]).reshape((-1, 4))
-                    threshold = 0.02
-                    non_black_ct = int(_get_np().sum(
-                        _get_np().max(pixels[:, :3], axis=1) > threshold))
-                    total_ct = pixels.shape[0]
-                    pct = non_black_ct / total_ct * 100
-                    print(f"[P5]   □ 烘焙像素非黑率: {pct:.1f}%")
-                break
+    if min(baked_img.size) > 0:
+        pixels = _get_np().array(baked_img.pixels[:]).reshape((-1, 4))
+        non_black_ct = int(_get_np().sum(
+            _get_np().max(pixels[:, :3], axis=1) > 0.02))
+        pct = non_black_ct / pixels.shape[0] * 100
+        print(f"[P5]   □ 烘焙像素非黑率: {pct:.1f}%")
+    return True
 
 
 # ═══════════════════════════════════════════════════════════════
 #  Main pipeline
 # ═══════════════════════════════════════════════════════════════
 
-def run_pipeline(mesh_obj=None):
+def run_pipeline(mesh_obj=None, output_dir=None):
     if mesh_obj is None:
         mesh_obj = bpy.context.active_object
 
@@ -1410,22 +1526,56 @@ def run_pipeline(mesh_obj=None):
         print("[Error] No mesh object selected or active")
         return False
 
+    # All phases use context-bound operators (duplicate, separate, bake,
+    # join).  A Blender object can exist in ``bpy.data`` while being linked to
+    # another scene or excluded from the current view layer; accepting it here
+    # would make those operators act on a different scene or fail after the
+    # pipeline has already created temporary datablocks.  Reject the mismatch
+    # before taking a snapshot or mutating any state.
+    view_objects = getattr(getattr(bpy.context, 'view_layer', None),
+                           'objects', ())
+    if not any(candidate is mesh_obj for candidate in view_objects):
+        print("[Error] Mesh object is not available in the active Blender view layer")
+        return False
+
     t0 = time.time()
     print("=" * 60)
     print("GEM2 PMX High→LowPoly Texture Bake Pipeline (v2)")
     print("=" * 60)
 
-    highpoly_obj, lowpoly_obj = phase1_backup(mesh_obj)
-    nv0, nf0, nv_final, nf_final = phase2_decimate(lowpoly_obj)
-    merged_mat, face_poly_count, body_poly_count = phase3_rebuild_uv_and_material(lowpoly_obj)
-    bake_ok = phase4_bake(lowpoly_obj, highpoly_obj, face_poly_count, body_poly_count)
-    phase5_cleanup(lowpoly_obj, highpoly_obj)
-
-    elapsed = time.time() - t0
-    print(f"\n[Pipeline] Total: {elapsed:.1f}s | "
-          f"{'ALL PHASES OK' if bake_ok else 'BAKE FAILED'}")
-
-    return bake_ok
+    context_state = _capture_pipeline_context(mesh_obj)
+    highpoly_obj = None
+    success = False
+    try:
+        active = bpy.context.active_object
+        if active is not None and active.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        highpoly_obj, lowpoly_obj = phase1_backup(mesh_obj)
+        phase2_decimate(lowpoly_obj)
+        merged_mat, face_poly_count, body_poly_count = phase3_rebuild_uv_and_material(lowpoly_obj)
+        merged_mat, baked_img, _node = _resolve_bake_target(lowpoly_obj, merged_mat)
+        if merged_mat is None or baked_img is None:
+            raise RuntimeError("UV/material rebuilding did not produce this task's bake target")
+        bake_ok = phase4_bake(
+            lowpoly_obj, highpoly_obj, face_poly_count, body_poly_count,
+            merged_mat=merged_mat, baked_img=baked_img)
+        if bake_ok:
+            success = bool(phase5_cleanup(
+                lowpoly_obj, highpoly_obj, merged_mat=merged_mat,
+                baked_img=baked_img, output_dir=output_dir))
+        return success
+    except Exception as error:
+        print(f"[Pipeline] Error: {error}")
+        import traceback
+        traceback.print_exc()
+        return False
+    finally:
+        _restore_pipeline_context(context_state)
+        elapsed = time.time() - t0
+        print(f"\n[Pipeline] Total: {elapsed:.1f}s | "
+              f"{'ALL PHASES OK' if success else 'FAILED - cleanup skipped'}")
+        if not success and _object_is_live(highpoly_obj):
+            print(f"[Pipeline] Recoverable source: {highpoly_obj.name}")
 
 
 def fast_run():
@@ -1438,12 +1588,8 @@ def fast_run():
 
 class GEM2_OT_NativeDecimateBake(bpy.types.Operator):
     bl_idname = "gem2.native_decimate_bake"
-    bl_label = "Native Decimate + Bake"
-    bl_description = (
-        "Face-separate -> body two-pass COLLAPSE -> rejoin -> "
-        "UV remap with gap (body Smart UV + face original UV) -> "
-        "Cycles body bake + direct face pixel copy -> cleanup"
-    )
+    bl_label = _("ui.decimate.label")
+    bl_description = _("ui.decimate.desc")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -1456,10 +1602,10 @@ class GEM2_OT_NativeDecimateBake(bpy.types.Operator):
     def execute(self, context):
         ok = run_pipeline(context.active_object)
         if ok:
-            self.report({'INFO'}, "Decimate + Bake pipeline completed")
+            self.report({'INFO'}, _("ui.decimate.done"))
         else:
-            self.report({'WARNING'}, "Pipeline finished with warnings — check console")
-        return {'FINISHED'}
+            self.report({'WARNING'}, _("ui.decimate.warning"))
+        return {'FINISHED'} if ok else {'CANCELLED'}
 
 
 CLASSES = (GEM2_OT_NativeDecimateBake,)
